@@ -12,7 +12,8 @@
  */
 
 import { basename,resolve } from "node:path";
-import { parseDocument } from "../services/documentParse";
+import { fetchScopedBytes, readScopedScratch } from "./invocation";
+import { documentJob } from "./documentWorker";
 import type { ScratchPad } from "../services/scratchPad";
 import type { ToolsRegistry,Tool } from "./registry";
 
@@ -21,6 +22,7 @@ const MAX_RESULT_CHARS = 20_000; // keep tool results from blowing up context
 export interface InternalToolsDeps {
   scratch: ScratchPad;
   registry?: ToolsRegistry;
+  searchCredential?: () => string | undefined;
 }
 
 export function buildInternalTools(deps: InternalToolsDeps): Tool[] {
@@ -39,16 +41,19 @@ export function buildInternalTools(deps: InternalToolsDeps): Tool[] {
         },
         required: ["path"],
       },
-      handler: async (args) => {
+      handler: async (args, context) => {
         const { path, mimeType } = args as { path?: string; mimeType?: string };
         if (!path) throw new Error('document_parse requires a "path" argument');
-        const file=deps.scratch.list().find(f=>resolve(f.path)===resolve(path));
+        const file=deps.scratch.list(context.files()).find(f=>resolve(f.path)===resolve(path));
         if(!file)throw new Error('Upload this document to the scratch pad first, or use a folder server connected through Tools.');
         const offset=Number(args.offset??0),maxChars=Number(args.maxChars??20000);
         if(!Number.isInteger(offset)||offset<0||!Number.isInteger(maxChars)||maxChars<1||maxChars>20000)throw new Error('Use a nonnegative offset and maxChars from 1 to 20000.');
-        const result=await parseDocument(file.path,mimeType);
-        const end=Math.min(result.text.length,offset+maxChars);
-        return `## document_parse: ${basename(path)} (${result.mimeType})\nCharacters ${Math.min(offset,result.text.length)}–${end} of ${result.text.length}${end<result.text.length?'; read the next section with offset '+end:''}\n\n${result.text.slice(offset,end)}`;
+        context.control?.assertLive();
+        const bytes=Uint8Array.from(deps.scratch.read(file.name)).buffer;
+        const signal=context.signal ?? context.control?.signal ?? new AbortController().signal;
+        const result=await documentJob({kind:"parse",name:file.name,mime:mimeType ?? file.type,bytes,offset,maxChars},signal);
+        const end=Math.min(result.total,offset+maxChars);
+        return `## document_parse: ${basename(path)} (${result.mimeType})\n${result.extractionNote?result.extractionNote+"\n":""}Characters ${Math.min(offset,result.total)}–${end} of ${result.total}${end<result.total?'; read the next section with offset '+end:''}\n\n${result.text}`;
       },
     },
     {
@@ -57,8 +62,8 @@ export function buildInternalTools(deps: InternalToolsDeps): Tool[] {
         "List files currently stored in the app's local scratch pad (uploaded or downloaded files), " +
         "with name, size, type, and absolute path.",
       parameters: { type: "object", properties: {} },
-      handler: async () => {
-        const files = deps.scratch.list();
+      handler: async (_args, context) => {
+        const files = deps.scratch.list(context.files());
         if (!files.length) return "The scratch pad is empty.";
         return files
           .map((f) => `- ${f.name} (${f.type}, ${f.size} bytes)\n  path: ${f.path}`)
@@ -75,10 +80,10 @@ export function buildInternalTools(deps: InternalToolsDeps): Tool[] {
         properties: { name: { type: "string", description: "File name in the scratch pad" } },
         required: ["name"],
       },
-      handler: async (args) => {
+      handler: async (args, context) => {
         const { name } = args as { name?: string };
         if (!name) throw new Error('scratch_read requires a "name" argument');
-        const buf = deps.scratch.read(name);
+        const buf = await readScopedScratch(context, name, selected => deps.scratch.read(selected));
         if (looksBinary(buf)) {
           return `scratch_read: ${name} looks like a binary file (${buf.length} bytes) — use document_parse with its full path, or a vision model.`;
         }
@@ -86,7 +91,7 @@ export function buildInternalTools(deps: InternalToolsDeps): Tool[] {
       },
     },
     {
-      name: "web_search",
+      name: "web_search", accountsForDispatch:true,
       description:
         "Search the web using a connected Tavily or Exa connector and return sources.",
       parameters: {
@@ -97,27 +102,30 @@ export function buildInternalTools(deps: InternalToolsDeps): Tool[] {
         },
         required: ["query"],
       },
-      handler: async (args) => {
+      handler: async (args, context) => {
         const { query, max_results } = args as { query?: string; max_results?: number };
         if (!query) throw new Error('web_search requires a "query" argument');
-        const connected=deps.registry?.specs().find(t=>t.name.startsWith('mcp__')&&/(?:tavily[_-]search|web_search_exa)$/.test(t.name));
-        if(connected){
-          const n=Math.min(Math.max(Math.trunc(max_results??5),1),10);
-          return deps.registry!.handle(connected.name,{query,...(connected.name.endsWith('web_search_exa')?{numResults:n}:{max_results:n})});
+        const isSearch = (name: string) => name.startsWith("mcp__") && /(?:tavily[_-]search|web_search_exa)$/.test(name);
+        const configured = deps.registry?.names().some(isSearch);
+        const connected = context.specs().find(tool => isSearch(tool.name));
+        if (connected) {
+          const n = Math.min(Math.max(Math.trunc(max_results ?? 5), 1), 10);
+          return context.invoke(connected.name, { query, ...(connected.name.endsWith("web_search_exa") ? { numResults: n } : { max_results: n }) });
         }
-        const key = process.env.TAVILY_API_KEY;
+        if (configured) throw Error("Connected search is outside the current scope");
+        const key = deps.searchCredential ? deps.searchCredential() : process.env.TAVILY_API_KEY;
         if (!key) {
           return "Web search needs a connector. Open Tools & MCP and connect Tavily or Exa; no file editing is needed.";
         }
         const n = Math.min(Math.max(Math.trunc(max_results ?? 5), 1), 10);
-        const res = await fetch("https://api.tavily.com/search", {
-          method: "POST",
-          headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-          body: JSON.stringify({ query, max_results: n }),
-          signal: AbortSignal.timeout(20_000),
+        const destination = "https://api.tavily.com/search";
+        const res = await fetchScopedBytes(destination, {
+          authorize: url => url === destination && context.allows("web_search", { ...args, url }),
+          headers: { "content-type": "application/json", authorization: "Bearer " + key },
+          body: JSON.stringify({ query, max_results: n }), maxBytes: 1024 * 1024,
+          timeoutMs: 20000, signal: context.signal, control:context.control, operation:"web_search",
         });
-        if (!res.ok) throw new Error(`Tavily search failed ${res.status}`);
-        const data: any = await res.json();
+        const data = JSON.parse(new TextDecoder().decode(res.bytes));
         const results: any[] = data.results ?? [];
         if (!results.length) return `web_search: no results for "${query}".`;
         return truncate(
@@ -129,7 +137,7 @@ export function buildInternalTools(deps: InternalToolsDeps): Tool[] {
       },
     },
     {
-      name: "web_extract",
+      name: "web_extract", accountsForDispatch:true,
       description:
         "Fetch a URL and return its readable text (HTML reduced to plain text). Good for reading a page found via web_search.",
       parameters: {
@@ -137,19 +145,18 @@ export function buildInternalTools(deps: InternalToolsDeps): Tool[] {
         properties: { url: { type: "string", description: "Absolute http(s) URL to fetch" } },
         required: ["url"],
       },
-      handler: async (args) => {
+      handler: async (args, context) => {
         const { url } = args as { url?: string };
         if (!url || !/^https?:\/\//i.test(url)) {
           throw new Error('web_extract requires an absolute http(s) "url" argument');
         }
-        const res = await fetch(url, {
+        const res = await fetchScopedBytes(url, {
+          authorize: destination => context.allows("web_extract", { url: destination }),
           headers: { "user-agent": "BrowserChat/0.1 (+desktop)" },
-          signal: AbortSignal.timeout(30_000),
-          redirect: "follow",
+          signal: context.signal, control:context.control, operation:"web_extract", timeoutMs: 30000, maxBytes: 2 * 1024 * 1024,
         });
-        if (!res.ok) throw new Error(`fetch failed ${res.status} for ${url}`);
-        const ctype = res.headers.get("content-type") ?? "";
-        const raw = await res.text();
+        const ctype = res.contentType;
+        const raw = new TextDecoder().decode(res.bytes);
         let text: string;
         if (/html/i.test(ctype) || /^\s*</.test(raw)) {
           text = htmlToText(raw);

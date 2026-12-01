@@ -1,6 +1,7 @@
 import { useEffect,useState,type ReactNode } from 'react';
 import type { BrowserChatBridge,FileMeta } from '../electron/ipc';
 import type { Skill,SkillDraft,ContextInfo } from '../electron/features';
+import {ChatWaitTime} from "./ChatWaitTime";
 const api=window.browserChat as BrowserChatBridge;
 export function Sheet({title,onClose,children}:{title:string;onClose:()=>void;children:ReactNode}){
  useEffect(()=>{const previous=document.activeElement as HTMLElement|null;const panel=document.querySelector<HTMLElement>('[data-product-sheet]');panel?.querySelector<HTMLButtonElement>('button')?.focus();
@@ -32,15 +33,74 @@ export function SkillsPanel({onClose,onUse,selected}:{onClose:()=>void;onUse:(id
  </Sheet>;
 }
 export {McpPanel} from './McpPanel';
-export function ContextPanel({info,conversationId,onClose,onChanged}:{info:ContextInfo|null;conversationId:string|null;onClose:()=>void;onChanged:()=>void}){
+export function ContextPanel({info,conversationId,branchId,onClose,onChanged,onRefresh}:{info:ContextInfo|null;conversationId:string|null;branchId?:string;onClose:()=>void;onChanged:()=>void;onRefresh?:()=>Promise<void>}){
  const [busy,setBusy]=useState(false),[feedback,setFeedback]=useState(''),[summary,setSummary]=useState(info?.summary??'');
- return <Sheet title="Conversation context" onClose={onClose}><p>The model uses a working context. Your complete transcript stays in History.</p>{info&&<><div className="context-big">~{info.usedTokens.toLocaleString()} <span>of {info.limitTokens.toLocaleString()} tokens</span></div><progress max={100} value={info.percent}/><p>Includes estimated tool and instruction context; {info.reservedTokens.toLocaleString()} tokens are reserved for the answer and overhead. This is an estimate, not a precise tokenizer reading.</p><p>{info.compacted?'Earlier exchanges have been compacted for the model.':'Automatic compaction will make room when the conversation grows.'}</p></>}
- <button className="primary" disabled={busy||!conversationId} onClick={()=>{setBusy(true);setFeedback('Creating a concise recap. Full history is kept…');void api.compactConversation(conversationId!).then(result=>{setSummary(result.summary);setFeedback(`Compacted ${result.removedMessages} earlier messages${result.mode==='extractive'?' using a local text recap':''}.`);onChanged();}).catch(e=>setFeedback(e.message)).finally(()=>setBusy(false));}}>{busy?'Compacting…':'Compact now'}</button>
- {conversationId&&<button className="link" disabled={busy} onClick={()=>void api.clearCompaction(conversationId).then(()=>{setSummary('');setFeedback('Saved compaction cleared. Automatic context limits still apply.');onChanged();}).catch(e=>setFeedback(e.message))}>Clear saved recap</button>}
+ useEffect(()=>{setSummary(info?.summary??'');},[conversationId,branchId,info?.summary]);
+ const [target,setTarget]=useState('');
+ const [ready,setReady]=useState(false);
+ useEffect(()=>{let open=true;api.getSettings().then(settings=>{if(open){
+   setTarget(String(settings.automatic?(info?.requestedContextTokens??settings.contextTokens):settings.contextTokens));setReady(true);
+ }}).catch(e=>{if(open)setFeedback(e.message);});return()=>{open=false;};},[]);
+ async function applyContext(){
+   if(!ready||busy)return;
+   const value=Number(target);
+   if(!Number.isSafeInteger(value)||value<2048||value>4194304){setFeedback('Choose a whole number from 2,048 to 4,194,304.');return;}
+   setBusy(true);
+   try{
+     const settings=await api.updateSettings({kind:'context',contextTokens:value});
+     window.dispatchEvent(new Event('browser-chat-context-changed'));
+     setFeedback(`Context saved with a ${settings.maxOutputTokens.toLocaleString()}-token output allowance.`);
+   }catch(e){setFeedback((e as Error).message);}finally{setBusy(false);}
+ }
+ return <Sheet title="Conversation context" onClose={onClose}><p>The model uses a working context. Your complete transcript stays in History.</p>{info&&<><div className="context-big">~{info.usedTokens.toLocaleString()} <span>of {info.limitTokens.toLocaleString()} tokens</span></div><progress max={100} value={info.percent}/><p>Includes estimated tool and instruction context; {info.reservedTokens.toLocaleString()} tokens are reserved for the answer and overhead. This is an estimate, not a precise tokenizer reading.</p>{!!info.recapReplacedMessages&&<p>A saved recap replaces {info.recapReplacedMessages} earlier messages and may omit details.</p>}{!!info.summarizedMessages&&<p>Automatic excerpts include text from {info.summarizedMessages} earlier messages and may omit details.</p>}{!!info.omittedMessages&&<p>{info.omittedMessages} earlier messages are omitted from this model context without excerpts.</p>}{info.usedTokens+info.reservedTokens>info.limitTokens?<p role="status">This input and answer allowance exceed the effective context.</p>:!info.recapReplacedMessages&&!info.summarizedMessages&&!info.omittedMessages&&<p>Earlier messages currently fit in the working context.</p>}</>}
+ <label>Working context tokens (Chat and Work)<input aria-label="Chat context tokens" type="number" min={2048} max={4194304} disabled={!ready||busy} value={target} onChange={e=>setTarget(e.target.value)}/></label>
+ <button disabled={!ready||busy||!target} onClick={()=>void applyContext()}>Apply context</button>
+ {info&&<p>Effective context: {info.limitTokens.toLocaleString()} tokens. Model maximum: {info.advertisedContextTokens?.toLocaleString()??'unreported'}. Loaded context: {info.loadedContextTokens?.toLocaleString()??'unreported'}.
+ {info.loadedContextTokens!==undefined&&info.loadedContextTokens<(info.requestedContextTokens??0)&&' Increase the loaded context in your model server, then refresh here.'}
+ {info.roleInputBytes!==undefined&&` This primary role also limits each request to ${info.roleInputBytes.toLocaleString()} bytes.`}</p>}
+ {onRefresh&&<button disabled={busy} onClick={()=>{setBusy(true);void onRefresh().then(()=>{onChanged();setFeedback('Model information refreshed.');}).catch(e=>setFeedback(e.message)).finally(()=>setBusy(false));}}>Refresh model information</button>}
+ <ChatWaitTime info={info}/>
+ <button className="primary" disabled={busy||!conversationId} onClick={()=>{setBusy(true);setFeedback('Checking earlier replies for compaction…');void api.compactConversation(conversationId!,branchId).then(result=>{setSummary(result.summary);setFeedback(result.summary);onChanged();}).catch(e=>setFeedback(e.message)).finally(()=>setBusy(false));}}>{busy?'Compacting…':'Compact now'}</button>
+ {conversationId&&<button className="link" disabled={busy} onClick={()=>void api.clearCompaction(conversationId,branchId).then(()=>{setSummary('');setFeedback('Saved compaction cleared. Automatic context limits still apply.');onChanged();}).catch(e=>setFeedback(e.message))}>Clear saved recap</button>}
  {summary&&<details open><summary>Working recap</summary><pre className="instructions-preview">{summary}</pre></details>}<p role="status">{feedback}</p></Sheet>;
 }
-export function FilesPanel({onClose}:{onClose:()=>void}){
- const [files,setFiles]=useState<FileMeta[]>([]),[feedback,setFeedback]=useState('');const refresh=()=>api.listFiles().then(setFiles);
- useEffect(()=>{void refresh();},[]);
- return <Sheet title="Files & outputs" onClose={onClose}><p>Attachments and files created by the assistant stay in this workspace until you remove them.</p>{files.map(file=><article className="server-card" key={file.name}><h3>{file.name}</h3><p>{Math.max(1,Math.round(file.size/1024))} KB · {file.type}</p><div className="panel-actions"><button onClick={()=>void api.openScratchFile(file.name).catch(e=>setFeedback(e.message))}>Open</button><button onClick={()=>void api.saveScratchFile(file.name).then(p=>{if(p)setFeedback(`Saved to ${p}`);}).catch(e=>setFeedback(e.message))}>Save a copy</button><button className="danger" onClick={()=>void api.deleteFile(file.name).then(refresh).catch(e=>setFeedback(e.message))}>Remove</button></div></article>)}{!files.length&&<p>No files yet. Attach a document or ask the assistant to create one.</p>}<p role="status">{feedback}</p></Sheet>;
+interface FilesProps { id?:string; branchId?:string; onClose:()=>void }
+
+export function FilesPanel(props:FilesProps){
+  return <BranchFilesPanel key={JSON.stringify([props.id,props.branchId])} {...props}/>;
+}
+
+function BranchFilesPanel({id,branchId,onClose}:FilesProps){
+  const [legacy,setLegacy] = useState(false);
+  return <Sheet title="Files & outputs" onClose={onClose}>
+    {id && <button aria-pressed={legacy} onClick={()=>setLegacy(!legacy)}>{legacy ? 'Show this chat' : 'Show earlier unassigned files'}</button>}
+    <ScopedFileList key={String(legacy)} id={id} branchId={branchId} legacy={legacy}/>
+  </Sheet>;
+}
+
+function ScopedFileList({id,branchId,legacy}:Omit<FilesProps,'onClose'>&{legacy:boolean}){
+  const [files,setFiles] = useState<FileMeta[]>([]);
+  const [feedback,setFeedback] = useState('');
+  const scope = legacy ? undefined : id;
+  const scopeBranch = scope ? branchId : undefined;
+  const refresh = () => api.listFiles(scope,scopeBranch).then(setFiles);
+  useEffect(()=>{
+    let current = true;
+    api.listFiles(scope,scopeBranch).then(rows=>{if(current)setFiles(rows);})
+      .catch(error=>{if(current)setFeedback(error.message);});
+    return ()=>{current=false;};
+  },[scope,scopeBranch]);
+  return <>
+    <p>{scope ? `Attachments and generated files for this ${scopeBranch ? 'branch' : 'conversation'}.` : 'Earlier unassigned files. Assign a file to a chat to make it available there.'}</p>
+    {files.map(file=><article className="server-card" key={file.name}>
+      <h3>{file.name}</h3><p>{Math.max(1,Math.round(file.size/1024))} KB · {file.type}</p>
+      <div className="panel-actions">
+        <button onClick={()=>void api.openScratchFile(file.name,scope,file,scopeBranch).catch(e=>setFeedback(e.message))}>Open</button>
+        {legacy&&id&&<button onClick={()=>void api.assignLegacyFile(file.name,id,branchId).then(refresh).catch(e=>setFeedback(e.message))}>Assign to this chat</button>}
+        <button onClick={()=>void api.saveScratchFile(file.name,scope,file,scopeBranch).then(p=>{if(p)setFeedback(`Saved to ${p}`);}).catch(e=>setFeedback(e.message))}>Save a copy</button>
+        <button className="danger" onClick={()=>void api.deleteFile(file.name,scope,scopeBranch).then(refresh).catch(e=>setFeedback(e.message))}>Remove</button>
+      </div></article>)}
+    {!files.length && <p>No files in this view.</p>}
+    <p role="status">{feedback}</p>
+  </>;
 }

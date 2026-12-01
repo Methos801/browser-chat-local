@@ -3,10 +3,13 @@ export async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let size = 0;
   let data: string[] = [];
   try {
     while (true) {
       const {done,value} = await reader.read();
+      size += value?.byteLength ?? 0;
+      if (size > 16 * 1024 * 1024) throw Error("Provider stream exceeds its byte limit.");
       buffer += done ? decoder.decode() : decoder.decode(value,{stream:true});
       let index: number;
       while ((index = buffer.indexOf("\n")) >= 0) {

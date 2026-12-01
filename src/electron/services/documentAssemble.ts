@@ -4,7 +4,8 @@ import { extname } from 'node:path';
 import type { ScratchPad } from './scratchPad';
 import type { FileMeta } from '../ipc';
 export const escapeXml=(s:string)=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
-export async function assembleDocument(scratch:ScratchPad,args:Record<string,unknown>,pdf?:(text:string)=>Promise<Buffer>):Promise<FileMeta>{
+/** Render bytes without publishing a file; worker callers send these back to the live owner. */
+export async function renderDocument(args:Record<string,unknown>,pdf?:(text:string)=>Promise<Buffer>):Promise<{name:string;mime:string;data:Buffer}>{
  const name=typeof args.name==='string'?args.name:'';
  const text=typeof args.text==='string'?args.text:'';
  const ext=extname(name).toLowerCase();
@@ -31,5 +32,11 @@ export async function assembleDocument(scratch:ScratchPad,args:Record<string,unk
  }else if(ext==='.pdf'){
   if(!pdf)throw Error('PDF export is available in the desktop app.');data=await pdf(text);mime='application/pdf';
  }else{data=Buffer.from(text,'utf8');mime=ext==='.md'?'text/markdown':'text/plain';}
+ return {name,mime,data};
+}
+
+export async function assembleDocument(scratch:ScratchPad,args:Record<string,unknown>,pdf?:(text:string)=>Promise<Buffer>,beforeSave?:()=>void):Promise<FileMeta>{
+ const {name,mime,data}=await renderDocument(args,pdf);
+ beforeSave?.();
  return scratch.save(name,mime,Uint8Array.from(data).buffer);
 }

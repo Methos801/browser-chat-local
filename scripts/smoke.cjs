@@ -16,7 +16,10 @@
  */
 
 const http = require("node:http");
-const { writeFileSync, mkdtempSync } = require("node:fs");
+const { writeFileSync, mkdtempSync, rmSync } = require("node:fs");
+const assert = require("node:assert/strict");
+const { AppDb } = require("../dist/store/db.js");
+const { ConversationStore } = require("../dist/store/conversations.js");
 const { tmpdir } = require("node:os");
 const { join, resolve, basename } = require("node:path");
 const { ConnectionManager } = require("../dist/store/connection.js");
@@ -218,7 +221,11 @@ async function main() {
     handler: async (args) => `fake result for ${args.query}`,
   });
 
-  const mgr = new ConnectionManager({ maxIterations: 6, registry: fakeRegistry });
+  const fixtureAuthority = (registry, files = () => []) => () => ({
+    allows: (name, args) => registry.has(name) && (name !== "web_extract" || !args || args.url === pageUrl),
+    files, onFileCreated() {},
+  });
+  const mgr = new ConnectionManager({ maxIterations: 6, registry: fakeRegistry, authority: fixtureAuthority(fakeRegistry) });
   const status = await mgr.connect({ id: "mock", name: "Mock", url });
   check(
     "connect() auto-detects OpenAI backend",
@@ -230,9 +237,81 @@ async function main() {
     status.connection?.models?.length === 1 && status.connection.models[0].id === "mock-9b",
   );
 
+  const alternate = await startMockServer();
+  let alternateRequests = 0;
+  alternate.server.on("request", () => { alternateRequests++; });
+  const directory = mkdtempSync(join(tmpdir(), "browserchat-routes-"));
+  const routeDbPath = join(directory, "model-routes.sqlite");
+  let routeDb = await new AppDb(routeDbPath).open();
+  try {
+    const vault = new Map();
+    let routes = new ConnectionManager({db: routeDb, secrets: vault});
+    const alternateUrl = `http://127.0.0.1:${alternate.port}/v1`;
+    const name = "Route fixture";
+    const original = await routes.connect({name, url, auth: "fixture-only"});
+    assert.equal(original.status, "connected");
+    const id = original.connection.id;
+    let history = new ConversationStore(routeDb);
+    const {id: conversationId} = history.create(id, "mock-9b");
+    const messages = [{role: "user", content: "SYNTHETIC_ROUTE_HISTORY"}];
+    history.append(conversationId, messages[0]);
+    const request = {connectionId: id, modelId: "mock-9b", conversationId, messages};
+    const renamed = await routes.connect({id, name: "Renamed", url: url.replace("/v1", "/")});
+    check("same canonical endpoint and account permits rename", renamed.status === "connected" && vault.get("model:" + id) === "fixture-only");
+    const changed = await routes.connect({id, name, url: alternateUrl, auth: "alternate-key"});
+    check("endpoint substitution is denied before discovery", changed.status === "error" && alternateRequests === 0);
+    const changedAccount = await routes.connect({id, name, url, auth: "different-key"});
+    const newAccount = await routes.connect({name, url, auth: "different-key"});
+    check("new account receives a distinct connection identity", changedAccount.status === "error" && newAccount.status === "connected" &&
+      newAccount.connection.id !== id && vault.get("model:" + id) === "fixture-only");
+    const previousBodies = state.bodies.length;
+    for (const bad of [{...request, connectionId: newAccount.connection.id}, {...request, modelId: "unlisted-fixture"}]) {
+      await assert.rejects(routes.streamChat(bad, () => {}));
+      await assert.rejects(routes.summarize(bad));
+    }
+    check("chat and compaction enforce stored route and listed model before generation", state.bodies.length === previousBodies);
+    const missingSessionKey = new ConnectionManager({db: routeDb, secrets: new Map()});
+    const locked = (await missingSessionKey.listConnections()).find(entry => entry.id === id);
+    assert.equal(locked?.health, "unavailable");
+    assert.equal(locked?.authConfigured, true);
+    assert.equal(locked?.auth, undefined);
+    assert.deepEqual(await missingSessionKey.listModels(id), []);
+    await assert.rejects(missingSessionKey.streamChat(request, () => {}), /original API key/);
+    await assert.rejects(missingSessionKey.summarize(request), /original API key/);
+    assert.equal((await missingSessionKey.connect({id, name, url})).status, "error");
+    check("a saved account with a missing session key stays visible and cannot send history", state.bodies.length === previousBodies);
+    await routes.removeConnection(id);
+    await routeDb.close();
+    routeDb = await new AppDb(routeDbPath).open();
+    history = new ConversationStore(routeDb);
+    routes = new ConnectionManager({db: routeDb, secrets: vault});
+    assert.deepEqual(history.load(conversationId), messages);
+    assert.equal(vault.has("model:" + id), false);
+    for (const input of [{url: alternateUrl, auth: "fixture-only"}, {url}, {url, auth: "different-key"}]) {
+      assert.equal((await routes.connect({id, name, ...input})).status, "error");
+    }
+    await assert.rejects(routes.summarize(request));
+    await assert.rejects(routes.streamChat(request, () => {}));
+    check("removal and restart retain local history, original identity and zero alternate requests", alternateRequests === 0 && state.bodies.length === previousBodies);
+    const resumed = await routes.connect({id, name, url, auth: "fixture-only"});
+    assert.equal(resumed.status, "connected");
+    assert.equal((await routes.streamChat(request, () => {})).content, "Done.");
+    assert.equal(await routes.summarize(request), "Done.");
+    check("original endpoint and re-entered account resume both chat and compaction", state.bodies.length === previousBodies + 2);
+    for (const badUrl of [alternateUrl + "?key=fixture", alternateUrl + "#fragment", alternateUrl.replace("//", "//user:pw@")]) {
+      assert.equal((await routes.connect({name, url: badUrl})).status, "error");
+    }
+    check("URL credentials, query strings and fragments are rejected before discovery", alternateRequests === 0);
+  } finally {
+    await routeDb.close();
+    await new Promise(resolve => alternate.server.close(resolve));
+    rmSync(directory, {recursive: true, force: true});
+    state.bodies.length = 0;
+  }
+
   state.firstCall = () => ({ name: "web_search", args: { query: "latest MLX benchmarks" } });
   state.finalText = "The latest MLX benchmarks show strong throughput.";
-  const turn1 = await runTurn(mgr, { message: "What are the latest MLX benchmarks?" }); // no toolNames → all registered
+  const turn1 = await runTurn(mgr, { message: "What are the latest MLX benchmarks?" }); // omission uses this fixture's explicit host grant
 
   const types = turn1.events.map((e) => e.type);
   check("streamed a status event", types.includes("status"));
@@ -255,7 +334,7 @@ async function main() {
   const chatBody = state.bodies.find((b) => b?.stream === true);
   const adv = chatBody?.tools?.find((t) => t.function?.name === "web_search"); // OpenAI-shaped
   check(
-    "advertises full registry schemas (no toolNames → all tools)",
+    "advertises the host-authorized catalog schema on omitted selection",
     Array.isArray(chatBody?.tools) && adv?.function?.description === FAKE_DESC &&
       adv?.function?.parameters?.properties?.query?.type === "string",
     JSON.stringify(chatBody?.tools?.map((t) => t.function?.name)),
@@ -295,7 +374,7 @@ async function main() {
   const docxPath = join(tmp, "scratch", "brief.docx");
   writeFileSync(docxPath, await makeDocx("DOCX SMOKE MARKER 67890"));
 
-  const docMgr = new ConnectionManager({ maxIterations: 6, registry: internalRegistry });
+  const docMgr = new ConnectionManager({ maxIterations: 6, registry: internalRegistry, authority: fixtureAuthority(internalRegistry, () => scratch.list().map(file => file.name)) });
   const docStatus = await docMgr.connect({ id: "docmock", name: "DocMock", url });
   check("internal tools: connect() succeeds", docStatus.status === "connected", JSON.stringify(docStatus));
 
@@ -369,7 +448,7 @@ async function main() {
   const bad = await runTurn(docMgr, { message: "Call something wrong", connectionId: "docmock" });
   check(
     "unknown tool: error fed back as a tool result, loop still completes",
-    /unknown tool/.test(bad.toolResult) && /Recovered/.test(bad.finalMsg.content ?? ""),
+    /unknown tool/i.test(bad.toolResult) && /Recovered/.test(bad.finalMsg.content ?? ""),
     bad.toolResult,
   );
 
@@ -409,7 +488,7 @@ async function main() {
 
   const mcpRegistry = new ToolsRegistry();
   for (const t of mcpTools) mcpRegistry.register(t);
-  const mcpMgr = new ConnectionManager({ maxIterations: 6, registry: mcpRegistry });
+  const mcpMgr = new ConnectionManager({ maxIterations: 6, registry: mcpRegistry, authority: fixtureAuthority(mcpRegistry) });
   const mcpStatus = await mcpMgr.connect({ id: "mock", name: "Mock", url });
   check("MCP: connect() succeeds", mcpStatus.status === "connected", JSON.stringify(mcpStatus));
 

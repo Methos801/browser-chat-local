@@ -1,0 +1,141 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const { execFileSync } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
+const { AppDb, ProfileRecoveryError } = require('../../dist/store/db');
+const { createLegacyProfile, verifyLegacyProfile } = require('./legacy-profile.cjs');
+
+function profile(t) {
+  const p = createLegacyProfile();
+  t.after(p.cleanup);
+  return p;
+}
+
+async function rejected(p, options = {}) {
+  const db = new AppDb(p.databasePath, options);
+  const error = await db.open().then(() => assert.fail('Expected recovery'), problem => problem);
+  assert.ok(error instanceof ProfileRecoveryError);
+  assert.equal(db.isOpen, false);
+  await db.close();
+  return error;
+}
+
+test('protected snapshot preserves nested files, empty directories and a referenced external config path', async t => {
+  const p = profile(t), external = profile(t);
+  fs.mkdirSync(path.join(p.directory, 'scratch', 'notes'));
+  fs.mkdirSync(path.join(p.directory, 'scratch', 'empty'));
+  fs.writeFileSync(path.join(p.directory, 'scratch', 'notes', 'source.bin'), Buffer.from([0, 1, 255]));
+  const mcpConfigPath = path.join(external.directory, 'mcp.config.json');
+  const originalConfig = fs.readFileSync(mcpConfigPath);
+  let paths;
+  const migrated = await new AppDb(p.databasePath, {
+    mcpConfigPath,
+    migrationCheckpoint(phase, current) { if (phase === 'backup-verified') paths = current; },
+  }).open();
+  await migrated.close();
+  const snapshot = path.join(paths.backupPath, 'browser-chat.sqlite');
+  const manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(paths.backupPath), 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.config, { external: mcpConfigPath });
+  assert.deepEqual(manifest.tables.map(it => it.name).sort(), ['connections','conversations','facts','messages','meta','skills']);
+  assert.equal(fs.existsSync(path.join(paths.backupPath, 'mcp.config.json')), false);
+  assert.deepEqual(fs.readFileSync(mcpConfigPath), originalConfig);
+  assert.deepEqual(fs.readFileSync(path.join(paths.backupPath, 'scratch', 'notes', 'source.bin')), Buffer.from([0,1,255]));
+  assert.ok(fs.statSync(path.join(paths.backupPath, 'scratch', 'empty')).isDirectory());
+  if (process.platform === 'win32') {
+    const acl = execFileSync(path.join(process.env.SystemRoot, 'System32', 'icacls.exe'), [snapshot], {encoding:'utf8',windowsHide:true});
+    assert.doesNotMatch(acl, /Everyone|Authenticated Users|BUILTIN\\Users/i);
+  } else {
+    assert.equal(fs.statSync(snapshot).mode & 0o077, 0);
+    assert.equal(fs.statSync(paths.backupPath).mode & 0o077, 0);
+  }
+});
+
+test('missing backup, same-size companion corruption and write failure preserve the original', async t => {
+  for (const fault of ['missing', 'same-size', 'disk-full']) {
+    const p = profile(t);
+    const original = fs.readFileSync(p.databasePath);
+    let freeSpace;
+    const error = await rejected(p, { migrationCheckpoint(phase, paths) {
+      if (phase !== 'backup-verified') return;
+      const backup = path.join(paths.backupPath, 'scratch', 'minutes.md');
+      if (fault === 'missing') fs.renameSync(paths.backupPath, paths.backupPath + '-disconnected');
+      else if (fault === 'same-size') {
+        const changed = fs.readFileSync(backup);
+        changed[0] ^= 1;
+        fs.writeFileSync(backup, changed);
+      } else {
+        // Inject a real filesystem-call failure when fsync commits the staged image.
+        const flush = fs.fsyncSync;
+        freeSpace = t.mock.method(fs, 'fsyncSync', () => {
+          freeSpace.mock.restore();
+          throw Object.assign(Error('No space left on device'), {code:'ENOSPC'});
+        });
+        assert.notEqual(fs.fsyncSync, flush);
+      }
+    } });
+    assert.equal(error.kind, 'migration');
+    assert.deepEqual(fs.readFileSync(p.databasePath), original);
+    verifyLegacyProfile(p.directory);
+    const repaired = await new AppDb(p.databasePath).open();
+    assert.equal(repaired.get("SELECT value FROM meta WHERE key='schema_version'").value, '2');
+    await repaired.close();
+  }
+});
+
+test('a failed first active checksum restores the physical v1 snapshot and preserves the candidate', async t => {
+  const p = profile(t);
+  const original = fs.readFileSync(p.databasePath);
+  let directory;
+  const error = await rejected(p, { migrationCheckpoint(phase, paths) {
+    if (phase !== 'first-reopen') return;
+    directory = path.dirname(paths.backupPath);
+    const bytes = fs.readFileSync(paths.databasePath);
+    bytes[bytes.length - 1] ^= 1;
+    fs.writeFileSync(paths.databasePath, bytes);
+  } });
+  assert.equal(error.kind, 'migration');
+  assert.deepEqual(fs.readFileSync(p.databasePath), original);
+  assert.equal(fs.readdirSync(directory).filter(name => name.startsWith('failed-candidate-')).length, 1);
+  await (await new AppDb(p.databasePath).open()).close();
+});
+
+test('future and corrupt databases export their bytes without writing to the profile', async t => {
+  for (const kind of ['future','corrupt','truncated']) {
+    const p = profile(t), out = profile(t);
+    if (kind === 'future') {
+      const db = new DatabaseSync(p.databasePath);
+      try { db.exec("UPDATE meta SET value='99' WHERE key='schema_version'"); } finally { db.close(); }
+    } else fs.writeFileSync(p.databasePath, kind === 'corrupt' ? Buffer.from('unreadable profile') : Buffer.alloc(0));
+    const original = fs.readFileSync(p.databasePath);
+    const resources = fs.readdirSync(p.directory).sort();
+    const error = await rejected(p);
+    assert.equal(error.kind, kind === 'future' ? 'future' : 'corrupt');
+    const dest = path.join(out.directory, 'new-recovery-export');
+    error.exportTo(dest);
+    assert.throws(() => error.exportTo(dest));
+    assert.throws(() => error.exportTo(path.join(p.directory, 'nested')));
+    assert.deepEqual(fs.readFileSync(path.join(dest, 'browser-chat.sqlite')), original);
+    assert.deepEqual(fs.readFileSync(path.join(dest, 'scratch', 'minutes.md')), fs.readFileSync(path.join(p.directory, 'scratch', 'minutes.md')));
+    assert.deepEqual(fs.readFileSync(p.databasePath), original);
+    assert.deepEqual(fs.readdirSync(p.directory).sort(), resources);
+  }
+});
+
+test('linked scratch files and directory junctions do not enter a backup', async t => {
+  const p = profile(t), other = profile(t);
+  const original = fs.readFileSync(p.databasePath);
+  const external = path.join(other.directory, 'mcp.config.json');
+  const externalBytes = fs.readFileSync(external);
+  const alias = path.join(p.directory, 'scratch', 'linked');
+  fs.linkSync(external, alias);
+  try { await rejected(p); } finally { fs.unlinkSync(alias); }
+  fs.symlinkSync(other.directory, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  try { await rejected(p); } finally { fs.unlinkSync(alias); }
+  assert.deepEqual(fs.readFileSync(p.databasePath), original);
+  assert.deepEqual(fs.readFileSync(external), externalBytes);
+  await (await new AppDb(p.databasePath).open()).close();
+});

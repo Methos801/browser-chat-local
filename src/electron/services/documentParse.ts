@@ -12,11 +12,12 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import mammoth from "mammoth";
-import { Workbook } from "exceljs";
+import { Workbook, ValueType, type Cell, type CellValue } from "exceljs";
 
 export interface DocumentParseResult {
   mimeType: string;
   text: string;
+  extractionNote?: string;
 }
 
 /**
@@ -24,12 +25,12 @@ export interface DocumentParseResult {
  * runtime, so narrow it here. Mammoth's input accepts { path | buffer | file }.
  */
 const { convertToMarkdown } = mammoth as unknown as {
-  convertToMarkdown: (input: { buffer: ArrayBuffer }) => Promise<{ value: string; messages: unknown[] }>;
+  convertToMarkdown: (input:{buffer:ArrayBuffer},options:{convertImage:()=>never[];externalFileAccess:false})=>Promise<{value:string}>;
 };
 
-/** Max rows/columns rendered per XLSX sheet before truncating the table. */
-const MAX_ROWS = 200;
-const MAX_COLS = 40;
+// Bound expanded workbooks even when a small compressed file contains millions of cells.
+const workbookLimits={cells:250000,bytes:8*1024*1024};
+type Extracted=Omit<DocumentParseResult,"mimeType">;
 
 /**
  * Parse a file on disk into `{ mimeType, text }`. `mimeType` may be omitted and
@@ -45,18 +46,23 @@ export async function parseDocument(
   // parsing — otherwise a later read would overwrite an earlier file's bytes.
   // The copy is accepted by pdfjs (data), mammoth (source) and exceljs (load)
   // without conversion, avoiding Buffer/Uint8Array typing churn across the libs.
-  const bytes = readFileSync(path);
+  return parseDocumentBytes(path, readFileSync(path), mime);
+}
+
+export async function parseDocumentBytes(
+  path: string, bytes: Uint8Array, mime: string = mimeTypeFromPath(path)
+): Promise<DocumentParseResult> {
   const copy = new Uint8Array(bytes.length);
   copy.set(bytes);
   const arrayBuffer: ArrayBuffer = copy.buffer;
 
   switch (mime) {
     case "application/pdf":
-      return { mimeType: mime, text: await extractPdf(arrayBuffer) };
+      return { mimeType: mime, ...await extractPdf(arrayBuffer) };
     case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-      return { mimeType: mime, text: await extractDocx(arrayBuffer) };
+      return { mimeType: mime, ...await extractDocx(arrayBuffer) };
     case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
-      return { mimeType: mime, text: await extractXlsx(arrayBuffer) };
+      return { mimeType: mime, ...await extractXlsx(arrayBuffer) };
     case "text/markdown":
     case "text/plain":
       return { mimeType: mime, text: new TextDecoder().decode(arrayBuffer) };
@@ -91,78 +97,83 @@ async function loadPdfJs() {
  * fetch. Text extraction needs no font data; real PDFs embed font subsets
  * anyway, so the warning only appears for the rare non-embedded base-14 PDF.
  */
-async function extractPdf(bytes: ArrayBuffer): Promise<string> {
-  const pdfjs = await loadPdfJs();
-  const doc = await pdfjs.getDocument({ data: bytes }).promise;
-  const pages: string[] = [];
-  for (let i = 1; i <= doc.numPages; i++) {
-    const page = await doc.getPage(i);
-    const text = await page.getTextContent();
-    const str = text.items.map((item: any) => item.str ?? "").join(" ");
-    pages.push(`--- Page ${i}/${doc.numPages} ---\n${str.trim()}`);
-  }
-  const all = pages.join("\n\n").trim();
-  return (
-    all ||
-    "(no extractable text layer — this looks like a scanned image; use an OCR or vision model to read it)"
-  );
+async function extractPdf(bytes:ArrayBuffer):Promise<Extracted> {
+  const pdfjs=await loadPdfJs();
+  const loading=pdfjs.getDocument({data:bytes});
+  const doc=await loading.promise;
+  const pages:string[]=[],missing:number[]=[];
+  try {
+    for(let i=1;i<=doc.numPages;i++){
+      try {
+        const page=await doc.getPage(i),content=await page.getTextContent();
+        const text=content.items.map(item=>"str" in item?item.str:"").join(" ").trim();
+        if(text)pages.push("--- Page "+i+"/"+doc.numPages+" ---\n"+text);
+        else missing.push(i);
+      }catch{missing.push(i);}
+    }
+    if(!pages.length)return {text:"",extractionNote:"No readable PDF text layer was found. Use OCR for scanned pages."};
+    const extractionNote=missing.length?"No readable text was extracted from "+missing.length+" of "+doc.numPages+" PDF pages ("+
+      missing.slice(0,12).join(", ")+(missing.length>12?", …":"")+"). Check those pages in the original.":undefined;
+    return {text:pages.join("\n\n"),...(extractionNote?{extractionNote}:{})};
+  }finally{await loading.destroy();}
 }
 
-async function extractDocx(bytes: ArrayBuffer): Promise<string> {
-  const { value } = await convertToMarkdown({ buffer: bytes });
-  return value.trim() || "(no extractable text in the DOCX)";
+async function extractDocx(bytes:ArrayBuffer):Promise<Extracted> {
+  let images=0;
+  // Mammoth otherwise embeds the image data as a base64 Markdown URL.
+  const {value}=await convertToMarkdown({buffer:bytes},{convertImage:()=>{images++;return [];},externalFileAccess:false});
+  const text=value.trim();
+  if(images)return {text,extractionNote:(text?"":"No readable body text. ")+images+" embedded image"+(images===1?" was":"s were")+" excluded from text extraction. Use OCR to read image content."};
+  return text?{text}:{text:"",extractionNote:"No readable body text was extracted from this Word document."};
 }
 
-async function extractXlsx(bytes: ArrayBuffer): Promise<string> {
-  const workbook = new Workbook();
-  await workbook.xlsx.load(bytes);
-
-  const sheets: string[] = [];
-  workbook.worksheets.forEach((sheet) => {
-    const matrix: string[][] = [];
-    sheet.eachRow((row) => {
-      const cells: string[] = [];
-      row.eachCell((cell) => cells.push(cellToString(cell.value)));
-      if (cells.some((c) => c.length > 0)) matrix.push(cells);
+/** Preserve actual addresses, including sparse rows, columns and later worksheets. */
+async function extractXlsx(bytes:ArrayBuffer):Promise<Extracted>{
+  const book=new Workbook();
+  await book.xlsx.load(bytes);
+  const parts:string[]=[];
+  let size=0,cells=0,stoppedAt:string|undefined;
+  for(const sheet of book.worksheets){
+    if(stoppedAt)break;
+    let started=false;
+    sheet.eachRow(row=>{
+      if(stoppedAt)return;
+      row.eachCell(cell=>{
+        if(stoppedAt||cell.type===ValueType.Merge)return;
+        const value=cellValue(cell);
+        if(!value.trim())return;
+        const head=started?"":(parts.length?"\n":"")+"### Sheet: "+sheet.name+"\n\n| Cell | Value |\n| --- | --- |\n";
+        const line=head+"| "+cell.address+" | "+value.replace(/\|/g,"\\|").replace(/\r\n?|\n/g," ↵ ")+" |\n";
+        const width=Buffer.byteLength(line);
+        if(cells>=workbookLimits.cells||size+width>workbookLimits.bytes){
+          stoppedAt=sheet.name+"!"+cell.address;return;
+        }
+        started=true;parts.push(line);size+=width;cells++;
+      });
     });
-    sheets.push(`### Sheet: ${sheet.name}\n\n${buildTable(matrix)}`);
-  });
-  return sheets.join("\n\n");
-}
-
-/* ----------------------------- formatting --------------------------- */
-
-/** Render a markdown table from a 2D string matrix (header = first row). */
-function buildTable(matrix: string[][]): string {
-  if (!matrix.length) return "(empty sheet)";
-  const rows = matrix.slice(0, MAX_ROWS + 1);
-  const header = rows[0];
-  const cols = Math.min(header.length, MAX_COLS);
-  const head = `| ${header.slice(0, cols).map(escapeCell).join(" | ")} |`;
-  const sep = `| ${Array.from({ length: cols }, () => "---").join(" | ")} |`;
-  const body = rows.slice(1).map((r) => `| ${r.slice(0, cols).map(escapeCell).join(" | ")} |`);
-  const out = [head, sep, ...body];
-  if (matrix.length > MAX_ROWS || header.length > MAX_COLS) {
-    out.push(`… (truncated to ${MAX_ROWS} rows × ${MAX_COLS} columns)`);
   }
-  return out.join("\n");
+  const text=parts.join("").trimEnd();
+  if(stoppedAt)return {text,extractionNote:"Workbook extraction stopped before "+stoppedAt+" after "+cells.toLocaleString("en-US")+
+    " populated cells. Later cells and worksheets were omitted (250,000 cells or 8 MiB of rendered text per workbook)."};
+  return cells?{text}:{text:"",extractionNote:"No populated worksheet cells were found."};
 }
 
-function escapeCell(value: string): string {
-  return value.replace(/\|/g, "\\|").replace(/\n/g, " ");
+function simpleValue(value:CellValue|undefined):string {
+  if(value==null)return "";
+  if(value instanceof Date)return value.toISOString();
+  if(typeof value!=="object")return String(value);
+  if("error" in value)return value.error;
+  if("richText" in value)return value.richText.map(part=>part.text).join("");
+  if("hyperlink" in value)return value.text===value.hyperlink?value.text:value.text+" ("+value.hyperlink+")";
+  return "";
 }
 
-/** Flatten an ExcelJS cell value (string/number/Date/Hyperlink/RichText) to text. */
-function cellToString(value: unknown): string {
-  if (value == null) return "";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (value instanceof Date) return value.toISOString();
-  if (value instanceof Error) return `[error: ${value.message}]`;
-  if (Array.isArray(value)) return value.map((r: { text: string }) => r.text).join(" ");
-  const hyper = value as { target?: string };
-  if (hyper && typeof hyper.target === "string") return hyper.target;
-  return String(value);
+function cellValue(cell:Cell):string {
+  if(cell.type!==ValueType.Formula)return simpleValue(cell.value);
+  const literal=cell.value;
+  const formula=cell.formula||(literal&&typeof literal==="object"&&"sharedFormula" in literal?"shared formula from "+literal.sharedFormula:"formula");
+  const cached=simpleValue(cell.result);
+  return "="+formula+(cached?" → "+cached:" (no stored result)");
 }
 
 /* ------------------------------ helpers ----------------------------- */
@@ -172,6 +183,7 @@ function mimeTypeFromPath(path: string): string {
   return (
     {
       pdf: "application/pdf",
+      txt: "text/plain",
       md: "text/markdown",
       markdown: "text/markdown",
       docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",

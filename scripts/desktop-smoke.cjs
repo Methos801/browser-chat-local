@@ -1,5 +1,6 @@
 /** Exercise the real Electron window + preload + React composer against a mock backend. */
 const {app,BrowserWindow}=require('electron');
+require('./fixtures/electron-errors.cjs').installElectronErrors('Chat desktop smoke');
 const {mkdtempSync,writeFileSync,rmSync,mkdirSync}=require('node:fs');
 const {tmpdir}=require('node:os');
 const {join,resolve}=require('node:path');

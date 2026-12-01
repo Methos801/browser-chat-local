@@ -5,6 +5,7 @@ const {AppDb}=require('../dist/store/db');const {SecretStore}=require('../dist/s
 let passed=0;const check=(name,fn)=>{fn();passed++;console.log('  ✓ '+name);};
 const fixtureSkill='---\nname: source-check\ndescription: |\n  Check sources and compare supplied evidence.\nargument-hint: document or question\n---\nRead the supplied material. State what is known and what is missing.';
 (async()=>{
+ const fixtureAuthority={allows:()=>true,files:()=>[],onFileCreated() {}};
  const dir=mkdtempSync(join(tmpdir(),'browser-chat-features-'));let db;let manager;let server;
  try{
   db=await new AppDb(join(dir,'test.sqlite')).open();const settings=new SettingsStore(db),history=new ConversationStore(db),library=new SkillLibrary(db),context=new ContextStore(db);
@@ -15,30 +16,40 @@ const fixtureSkill='---\nname: source-check\ndescription: |\n  Check sources and
   const draft=parseSkill(fixtureSkill);check('standard YAML metadata and multi-line description parse correctly',()=>{assert.equal(draft.name,'source-check');assert.equal(draft.hint,'document or question');assert.match(draft.description,/Check sources/);});
   check('invalid skill headers fail with an actionable error',()=>assert.throws(()=>parseSkill('# no metadata'),/SKILL.md/));
   const added=library.add({...draft,resources:{'references/checklist.md':'Verify the original source.'}});check('reviewed import preserves reference content',()=>assert.deepEqual(added.resources,['references/checklist.md']));
-  assert.match(await library.referenceTool().handler({skillId:added.id,path:'references/checklist.md'}),/original source/);
-  library.toggle(added.id,false);await assert.rejects(()=>library.referenceTool().handler({skillId:added.id,path:'references/checklist.md'}));check('disabled skills cannot be loaded through the reference tool',()=>assert.equal(library.select({messages:[],skillIds:[added.id]}).length,0));
+  assert.match(await library.referenceTool().handler({skillId:added.id,path:'references/checklist.md'},fixtureAuthority),/original source/);
+  library.toggle(added.id,false);await assert.rejects(()=>library.referenceTool().handler({skillId:added.id,path:'references/checklist.md'},fixtureAuthority));check('disabled skills cannot be loaded through the reference tool',()=>assert.equal(library.select({messages:[],skillIds:[added.id]}).length,0));
   check('skill resource traversal is rejected',()=>assert.throws(()=>library.add({...draft,resources:{'../outside.txt':'bad'}}),/Invalid/));
   const folder=join(dir,'source-skill');mkdirSync(join(folder,'references'),{recursive:true});writeFileSync(join(folder,'SKILL.md'),fixtureSkill);writeFileSync(join(folder,'references','guide.md'),'Bundled guidance');
   check('folder import reads bundled references for review',()=>assert.equal(readSkillFolder(folder).resources['references/guide.md'],'Bundled guidance'));
-  const outside=join(dir,'outside.txt');writeFileSync(outside,'not selected');symlinkSync(outside,join(folder,'references','escape.txt'));
+  const outsideFolder = join(dir, 'outside-folder');
+  const outside = join(outsideFolder, 'outside.txt');
+  mkdirSync(outsideFolder);
+  writeFileSync(outside, 'not selected');
+  if (process.platform === 'win32') {
+    // A directory junction exercises real-path containment without symlink privileges.
+    symlinkSync(outsideFolder, join(folder, 'references', 'escape'), 'junction');
+  } else {
+    symlinkSync(outside, join(folder, 'references', 'escape.txt'));
+  }
   check('folder import refuses references outside the chosen package',()=>assert.throws(()=>readSkillFolder(folder),/outside/));
   const registry=new ToolsRegistry();registry.register({name:'document_parse',description:'read document',parameters:{},handler:async()=>''});registry.register({name:'mcp__sample__read',description:'read sample',parameters:{},handler:async()=>''});
-  const applied=library.apply({connectionId:'x',modelId:'x',skillIds:['document-review'],messages:[{role:'user',content:'Review this document'}]},registry);
+  const applied=library.apply({connectionId:'x',modelId:'x',skillIds:['document-review'],messages:[{role:'user',content:'Review this document'}]},registry,fixtureAuthority);
   check('selected skill instructions and actual available tool schemas reach the request',()=>{assert.match(applied.request.messages[0].content,/Review a document/);assert(applied.request.tools.some(t=>t.name==='document_parse'));});
   check('automatic skill selection matches a document review task',()=>assert(library.select({messages:[{role:'user',content:'Review and summarize the attached document'}]}).some(s=>s.id==='document-review')));
   registry.removePrefix('mcp__');check('disabling/reloading MCP can remove stale registry tools',()=>assert(!registry.has('mcp__sample__read')));
   const conv=history.create('fixture','fixture');const messages=[{role:'user',content:'The launch is Friday. Keep the red label.'},{role:'assistant',content:'Friday launch, red label.'},{role:'user',content:'What remains to do?'},{role:'assistant',content:'Review the checklist.'}];history.replaceMessages(conv.id,messages);
-  const req={connectionId:'fixture',modelId:'fixture',conversationId:conv.id,messages};const result=await context.compact(req,async()=> 'Launch Friday. Keep the red label. Current open task: review the checklist.');
-  check('model-assisted compaction saves a bounded factual recap',()=>{assert.equal(result.mode,'model');assert.equal(result.removedMessages,2);});
+  const req={connectionId:'fixture',modelId:'fixture',conversationId:conv.id,messages};const result=await context.compact(req,async()=> '{"keep":[]}');
+  check('model-assisted compaction accepts an exact selection of earlier replies',()=>{assert.equal(result.mode,'model');assert.equal(result.removedMessages,1);});
   check('compaction keeps the complete saved transcript untouched',()=>assert.deepEqual(history.load(conv.id),messages));
-  const reloaded=context.apply({...req,messages:messages.map((m,i)=>({...m,id:'new-ui-'+i}))});check('saved compaction survives regenerated renderer message IDs',()=>{assert(reloaded.contextCompacted);assert.match(reloaded.messages[0].content,/Launch Friday/);});
+  const reloaded=context.apply({...req,messages:messages.map((m,i)=>({...m,id:'new-ui-'+i}))});check('saved compaction survives regenerated renderer message IDs',()=>{assert(reloaded.contextCompacted);assert.equal(reloaded.messages[0].content,messages[0].content);});
+  context.clear(conv.id);
   const fallback=await context.compact(req,async()=>{throw Error('offline');});check('compaction has a working offline extractive fallback',()=>assert.equal(fallback.mode,'extractive'));
   context.clear(conv.id);check('clearing the saved recap restores full working transcript',()=>assert.equal(context.apply(req).messages.length,messages.length));
   const scratch=new ScratchPad(dir);
   const documentTool=buildInternalTools({scratch}).find(t=>t.name==='document_parse');
-  await assert.rejects(()=>documentTool.handler({path:outside}),/Upload this document/);check('document tools cannot acquire arbitrary file access from skill instructions',()=>assert(true));
+  await assert.rejects(()=>documentTool.handler({path:outside},fixtureAuthority),/Upload this document/);check('document tools cannot acquire arbitrary file access from skill instructions',()=>assert(true));
   const longFile=scratch.save('long.md','text/markdown',new TextEncoder().encode('a'.repeat(25000)+'PAGINATION_MARKER').buffer);
-  const section=await documentTool.handler({path:longFile.path,offset:25000,maxChars:1000});check('long attachments can be read in bounded source-labelled sections',()=>assert.match(section,/PAGINATION_MARKER/));
+  const section=await documentTool.handler({path:longFile.path,offset:25000,maxChars:1000},{...fixtureAuthority,files:()=>[longFile.name]});check('long attachments can be read in bounded source-labelled sections',()=>assert.match(section,/PAGINATION_MARKER/));
   const doc=await assembleDocument(scratch,{name:'review.docx',text:'# Review\nFacts & details <preserved>\nUnicode: café — résumé'});const parsed=await parseDocument(doc.path);
   check('generated editable DOCX round-trips through the actual parser',()=>assert.match(parsed.text,/Facts & details <preserved>/));
   const xlsx=await assembleDocument(scratch,{name:'budget.xlsx',rows:[['Item','Amount'],['One',42],['Two',58]]});check('generated XLSX preserves tabular data',()=>assert.equal((readFileSync(xlsx.path)).subarray(0,2).toString(),'PK'));
@@ -83,7 +94,7 @@ const fixtureSkill='---\nname: source-check\ndescription: |\n  Check sources and
   check('automatic mode gives a reasoning model bounded extra room to finish',()=>{assert.equal(recovered.content,'Text-only answer');assert(reasoningEvents.some(e=>e.type==='status'&&e.message.includes('more room')));assert(!JSON.stringify(reasoningEvents).includes('PRIVATE_INTERNAL_REASONING'));});
   const config=join(dir,'mcp.json');manager=new McpManager(config,{secrets,openExternal:async url=>{const auth=new URL(url);await fetch(auth.searchParams.get('redirect_uri')+'?state='+encodeURIComponent(auth.searchParams.get('state'))+'&code=fixture-code');}});
   manager.save({name:'remote',transport:'http',url:base+'/mcp',token:'fixture-token',enabled:true});const tools=await manager.connectAll();check('modern Streamable HTTP MCP connects and discovers tools',()=>assert.equal(tools[0].name,'mcp__remote__echo'));
-  assert.equal(await tools[0].handler({text:'round trip'}),'round trip');passed++;console.log('  ✓ remote MCP executes a real SDK tool round trip');
+  assert.equal(await tools[0].handler({text:'round trip'},fixtureAuthority),'round trip');passed++;console.log('  ✓ remote MCP executes a real SDK tool round trip');
   check('MCP UI state and config redact credentials',()=>{assert(!JSON.stringify(manager.list()).includes('fixture-token'));assert(!readFileSync(config,'utf8').includes('fixture-token'));assert.equal(manager.list()[0].hasToken,true);});
   await manager.close();manager.toggle('remote',false);assert.equal((await manager.connectAll()).length,0);check('disable immediately removes the server from the live tool set',()=>assert.equal(manager.list()[0].status,'disabled'));
   manager.save({name:'oauth',transport:'http',url:base+'/mcp',oauth:true,enabled:true});const signedIn=await manager.connectAll(undefined,'oauth');

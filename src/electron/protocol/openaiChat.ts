@@ -6,8 +6,9 @@
  * and parse the normalized tool_calls array back out.
  */
 
+import { ModelResponseError } from "../agent/runControl";
 import { sseData } from "./sse";
-import { extractText,extractToolCalls } from "./adapter";
+import { MAX_TOOL_CALLS_PER_ROUND,finishModelAnswer,fetchModelCatalog,boundedText,extractText,extractToolCalls,generationParameters,submitModel } from "./adapter";
 import type { ProtocolAdapter } from "./adapter";
 import type { ChatEvent, ChatMessage, ChatRequest, ModelInfo, ToolCallPart } from "../ipc";
 
@@ -17,38 +18,32 @@ export class OpenAIChatAdapter implements ProtocolAdapter {
   constructor(
     private readonly baseUrl: string,
     private readonly apiKey?: string,
+    private readonly isStrataModel:(modelId:string)=>boolean=()=>false,
+    private readonly catalogKind: "openai" | "ollama" = "openai",
   ) {}
 
-  private get url() {
+  get inferenceEndpoint():string {
     return `${this.baseUrl.replace(/\/$/, "")}/chat/completions`;
   }
 
-  async listModels(): Promise<ModelInfo[]> {
-    const res = await fetch(`${this.baseUrl.replace(/\/$/, "")}/models`, {
-      headers: this.authHeaders(),
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!res.ok) return [];
-    const data: any = await res.json().catch(() => ({}));
-    const items: any[] = Array.isArray(data) ? data : data.data ?? [];
-    return items.filter((m: any) => !/embed/i.test(m.id ?? "")).map((m: any) => ({
-      id: m.id,
-      name: m.name ?? m.id,
-      contextWindow: m.context_length,
-      maxOutputTokens: m.max_output_tokens,
-    }));
+  listModels(): Promise<ModelInfo[]> {
+    const headers = this.catalogKind === "ollama" ? undefined : this.authHeaders();
+    return fetchModelCatalog(this.baseUrl, this.catalogKind, headers);
   }
 
-  async chat(req: ChatRequest, emit: (e: ChatEvent) => void): Promise<ChatMessage> {
+  private requestBody(req:ChatRequest) {
     const body: any = {
       model: req.modelId,
       messages: this.buildMessages(req.messages),
       stream: true,
-      ...req.params,
+      ...generationParameters(req.params),
     };
-    delete body.timeout;
-    // Prefer full schemas from the ToolsRegistry; fall back to legacy
-    // bare names (stub schema) for backward compatibility.
+    const question=req.messages.filter(m=>m.role==="user").slice(-1)[0]?.content;
+    if(req.conversationId && question && /\n\nAttached [^\n]+:\n/.test(question) && this.isStrataModel(req.modelId) && Number.isSafeInteger(body.max_tokens)){
+      // Strata otherwise assigns up to 75% of the output allowance to thinking. Leave time for a visible document answer.
+      body.stream_options={include_usage:true};
+      body.reasoning_budget_tokens=Math.max(1,Math.min(1024,Math.floor(body.max_tokens/4)));
+    }
     if (req.tools && req.tools.length) {
       body.tools = req.tools.map((t) => ({
         type: "function",
@@ -56,45 +51,46 @@ export class OpenAIChatAdapter implements ProtocolAdapter {
       }));
       // Let the model decide whether to call tools.
       if (body.tool_choice === undefined) body.tool_choice = "auto";
-    } else if (req.toolNames && req.toolNames.length) {
-      body.tools = req.toolNames.map((name) => ({ type: "function", function: toolSchema(name) }));
-      if (body.tool_choice === undefined) body.tool_choice = "auto";
     }
 
-    let res = await fetch(this.url, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...this.authHeaders() },
-      body: JSON.stringify(body),
-      signal: AbortSignal.any([...(req.signal ? [req.signal] : []), AbortSignal.timeout((req.params?.timeout as number) ?? 120000)]),
-    });
+    return body;
+  }
+  serializedRequestBytes(req:ChatRequest):number {return Buffer.byteLength(JSON.stringify(this.requestBody(req)));}
+  async chat(req: ChatRequest, emit: (e: ChatEvent) => void, onToolsDisabled?: () => void,onReportedModel?:(id:string)=>void): Promise<ChatMessage> {
+    const body=this.requestBody(req);
+    return submitModel(req, this.inferenceEndpoint, {"content-type":"application/json", ...this.authHeaders()}, body,
+      (response, observe) => this.readResponse(response, event => {
+        req.control?.assertLive();
+        req.signal?.throwIfAborted();
+        emit(event);
+      }, observe, !!req.control),
+      () => {
+        onToolsDisabled?.();
+        delete body.tools;
+        delete body.tool_choice;
+        const notice = "This model cannot use tools. Answer only from the supplied text and state any resulting limitation. Never claim a tool or file operation was performed.";
+        body.messages.unshift({role:"system", content:notice});
+        emit({type:"status", message:"This model cannot use tools; continuing with the supplied text…"});
+      },onReportedModel);
+  }
 
-    if(!res.ok && res.status===400 && body.tools) {
-      const detail=await res.clone().text();
-      if(/tool/i.test(detail) && /not support|unsupported|does not|no tool|incompatible|template/i.test(detail)) {
-        delete body.tools;delete body.tool_choice;
-        const notice='This model cannot use tools. Answer only from the supplied text and state any resulting limitation. Never claim a tool or file operation was performed.';
-        body.messages.unshift({role:"system",content:notice});
-        emit({type:'status',message:'This model cannot use tools; continuing with the supplied text…'});
-        res=await fetch(this.url,{method:'POST',headers:{'content-type':'application/json',...this.authHeaders()},body:JSON.stringify(body),signal:AbortSignal.any([...(req.signal?[req.signal]:[]),AbortSignal.timeout((req.params?.timeout as number)??120000)])});
-      }
-    }
-    if (!res.ok || !res.body) {
-      const err = await res.text().catch(() => "");
-      throw new Error(`chat failed ${res.status}: ${err.slice(0, 300)}`);
-    }
-
+  private async readResponse(res: Response, emit: (event:ChatEvent) => void, observe: (block:any) => void, managed: boolean): Promise<ChatMessage> {
     if(res.headers.get('content-type')?.includes('application/json')) {
-      const raw=await res.json();const text=extractText(raw),calls=extractToolCalls(raw);
+      const raw=JSON.parse(await boundedText(res, 16 * 1024 * 1024));observe(raw);const text=extractText(raw),calls=extractToolCalls(raw);
       if(text)emit({type:'token',text});for(const call of calls)emit({type:'tool_call',call});
-      if(!text&&!calls.length)throw Error('The server returned no answer. Try reconnecting or choosing another model.');
-      return {role:'assistant',content:text,toolCalls:calls.length?calls:undefined};
+      return finishModelAnswer(text,calls,raw.choices?.[0]?.finish_reason==="length",!!(raw.choices?.[0]?.message?.reasoning_content||raw.choices?.[0]?.message?.reasoning));
     }
     let fullText = "";
     const toolCalls: ToolCallPart[] = [];
     let reasoningReported=false;
-    for await (const data of sseData(res.body)) {
-        if (data === "[DONE]") break;
+    let finished=false;
+    let limited=false;
+    for await (const data of sseData(res.body!)) {
+        if (data === "[DONE]") { finished = true; break; }
         const json = safeParse(data);
+        observe(json);
+        if(json?.choices?.[0]?.finish_reason==="length")limited=true;
+        if (json?.choices?.some((choice:any) => choice.finish_reason != null)) finished = true;
         if (json?.error) throw new Error(json.error.message ?? "Backend stream error");
         const delta: any = json?.choices?.[0]?.delta ?? {};
         if ((delta.reasoning_content || delta.reasoning) && !reasoningReported) {reasoningReported=true;emit({type:"status",message:"Model is reasoning…"});}
@@ -108,6 +104,7 @@ export class OpenAIChatAdapter implements ProtocolAdapter {
             // appending so the array actually grows.
             const idx = tc.index ?? (tc.id ? toolCalls.findIndex(t=>t.id === tc.id) : (tc.function?.name ? -1 : toolCalls.length - 1));
             const slot = idx < 0 ? toolCalls.length : idx;
+            if (!Number.isSafeInteger(slot) || slot >= MAX_TOOL_CALLS_PER_ROUND) throw Error("Invalid tool call index.");
             const existing = toolCalls[slot];
             const merged: ToolCallPart = {
               id: tc.id ?? existing?.id,
@@ -122,11 +119,9 @@ export class OpenAIChatAdapter implements ProtocolAdapter {
         }
     }
 
-    if(!fullText.trim()&&!toolCalls.length){
-      const error:any=new Error(reasoningReported?'The model used its response allowance while reasoning without finishing an answer. Try a shorter request or another model.':'The server ended the response without an answer. Try again or reconnect.');
-      if(reasoningReported)error.code='REASONING_BUDGET';throw error;
-    }
-    return { role: "assistant", content: fullText, toolCalls: toolCalls.length ? toolCalls : undefined };
+    if (Object.keys(toolCalls).length !== toolCalls.length) throw Error("Incomplete tool call sequence.");
+    if (managed && !finished) throw new ModelResponseError("The model connection closed before the reply finished.");
+    return finishModelAnswer(fullText,toolCalls,limited,reasoningReported && finished);
   }
 
   private buildMessages(messages: ChatMessage[]): any[] {
@@ -137,20 +132,12 @@ export class OpenAIChatAdapter implements ProtocolAdapter {
     });
   }
 
-  private authHeaders() {
+  private authHeaders(): Record<string,string> {
     return this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {};
   }
 }
 
 /* ------------------------------ helpers ------------------------------- */
-
-function toolSchema(name: string): { name: string; description: string; parameters: any } {
-  return {
-    name,
-    description: `${name}`,
-    parameters: { type: "object", properties: {} },
-  };
-}
 
 /**
  * Merge a tool-call argument fragment into a single value. Accumulates
@@ -169,7 +156,8 @@ function mergeArgs(
         : "";
   const combined = prev + raw;
   try {
-    return JSON.parse(combined);
+    const parsed = JSON.parse(combined);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : combined;
   } catch {
     return combined;
   }

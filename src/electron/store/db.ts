@@ -19,11 +19,12 @@
  * .wasm from the asar (see package.json "build").
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-import initSqlJs, { type Database as SqlDatabase, type SqlJsStatic } from "sql.js";
-
-const SCHEMA_VERSION = 1;
+import initSqlJs, { type Database as SqlDatabase } from "sql.js";
+import { dirname, relative, resolve } from "node:path";
+import { recoverBranchRuns } from "./branchSchema";
+import { openProfile, type MigrationOptions } from "./profileMigration";
+import { writeAtomic } from "./profileFiles";
+export { ProfileRecoveryError } from "./profileMigration";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -69,16 +70,17 @@ CREATE TABLE IF NOT EXISTS skills (
 );
 `;
 
-export interface AppDbOptions {
+export interface AppDbOptions extends MigrationOptions {
   /** Debounce before a dirty db is written to disk (ms). Default 250. */
   saveDelayMs?: number;
 }
 
 export class AppDb {
-  private sql: SqlJsStatic | null = null;
   private db: SqlDatabase | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
+  private scheduledFlushes: { resolve:()=>void; reject:(error:unknown)=>void }[] = [];
   private dirty = false;
+  private transactionDepth = 0;
 
   constructor(
     private readonly dbPath: string,
@@ -89,6 +91,20 @@ export class AppDb {
     return this.db !== null;
   }
 
+  ownsFile(path: string): boolean {
+    return this.isOpen && relative(resolve(this.dbPath), resolve(path)) === "";
+  }
+
+  inDirectory(path: string): boolean {
+    return this.isOpen && relative(dirname(resolve(this.dbPath)),resolve(path)) === "";
+  }
+
+  /** Capture committed edits awaiting the ordinary save timer, without writing the active file. */
+  pendingSnapshot(): Uint8Array | undefined {
+    if (this.transactionDepth) throw Error("Finish the active transaction before taking a profile snapshot.");
+    return this.dirty ? this.requireDb().export() : undefined;
+  }
+
   /** Load (or create) the database and apply the schema. */
   async open(): Promise<this> {
     if (this.db) return this;
@@ -97,22 +113,33 @@ export class AppDb {
     // package.json "build") makes the read work inside the packaged app.
     const wasmPath = require.resolve("sql.js/dist/sql-wasm.wasm");
     const SQL = await initSqlJs({ locateFile: () => wasmPath });
-    this.sql = SQL;
-    const file = existsSync(this.dbPath) ? readFileSync(this.dbPath) : null;
-    // Copy the bytes: the WASM heap owns its own memory afterwards.
-    this.db = file && file.length ? new SQL.Database(new Uint8Array(file)) : new SQL.Database();
-    this.db.exec(SCHEMA);
-    this.db.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)", [
-      String(SCHEMA_VERSION),
-    ]);
-    this.markDirty();
+    const opened = openProfile(SQL, this.dbPath, SCHEMA, this.opts);
+    try {
+      if (recoverBranchRuns(opened)) writeAtomic(this.dbPath, opened.export());
+      this.db = opened;
+    } catch (error) {
+      opened.close();
+      throw error;
+    }
     return this;
   }
 
-  transaction(fn: () => void): void {
-    this.requireDb().run("BEGIN");
-    try { fn(); this.requireDb().run("COMMIT"); }
-    catch (err) { this.requireDb().run("ROLLBACK"); throw err; }
+  transaction<T>(fn: () => T): T {
+    const db = this.requireDb();
+    const savepoint = "app_tx_" + this.transactionDepth;
+    db.run("SAVEPOINT " + savepoint);
+    this.transactionDepth++;
+    try {
+      const result=fn();
+      db.run("RELEASE SAVEPOINT " + savepoint);
+      return result;
+    } catch (error) {
+      db.run("ROLLBACK TO SAVEPOINT " + savepoint);
+      db.run("RELEASE SAVEPOINT " + savepoint);
+      throw error;
+    } finally {
+      this.transactionDepth--;
+    }
   }
 
   /** Execute a write statement; returns rows changed. */
@@ -149,26 +176,38 @@ export class AppDb {
 
   /** Write the in-memory db to disk (atomic: tmp + rename). No-op if clean. */
   async flush(): Promise<void> {
-    const db = this.db;
-    if (!db || !this.dirty) return;
-    const bytes = db.export();
-    mkdirSync(dirname(this.dbPath), { recursive: true });
-    const tmp = `${this.dbPath}.${process.pid}.tmp`;
-    writeFileSync(tmp, bytes, { mode: 0o600 });
-    renameSync(tmp, this.dbPath);
-    this.dirty = false;
+    this.flushSync();
+  }
+
+  /** Join the pending export and acknowledge only after its atomic write. */
+  flushScheduled(): Promise<void> {
+    if (!this.saveTimer) return this.flush();
+    return new Promise((resolve,reject)=>this.scheduledFlushes.push({resolve,reject}));
+  }
+
+  /** For synchronous host boundaries that must durably register a read before publishing bytes. */
+  flushSync(): void {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = null;
+    const scheduled = this.scheduledFlushes;
+    this.scheduledFlushes = [];
+    try {
+      if (this.db && this.dirty) {
+        writeAtomic(this.dbPath, this.db.export());
+        this.dirty = false;
+      }
+      for (const waiter of scheduled) waiter.resolve();
+    } catch (error) {
+      for (const waiter of scheduled) waiter.reject(error);
+      throw error;
+    }
   }
 
   /** Flush pending changes and release the WASM database. */
   async close(): Promise<void> {
-    if (this.saveTimer) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = null;
-    }
     await this.flush();
     this.db?.close();
     this.db = null;
-    this.sql = null;
     this.dirty = false;
   }
 

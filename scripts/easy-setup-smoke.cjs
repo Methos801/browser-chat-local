@@ -66,7 +66,9 @@ async function check(name, fn) { try { await fn(); passed++; console.log('PASS '
   const registry=new ToolsRegistry();let received;
   registry.register({name:'mcp__search__'+toolName,description:'Search',parameters:{},handler:async args=>{received=args;return 'fixture-source';}});
   const search=buildInternalTools({scratch:{},registry}).find(t=>t.name==='web_search');
-  assert.equal(await search.handler({query:'fixture query',max_results:3}),'fixture-source');assert.deepEqual(received,{query:'fixture query',[argName]:3});
+  registry.register(search);
+  const scope=registry.scoped({allows:()=>true,files:()=>[],onFileCreated() {}});
+  assert.equal(await scope.invoke('web_search',{query:'fixture query',max_results:3}),'fixture-source');assert.deepEqual(received,{query:'fixture query',[argName]:3});
  });
  await check('canceling browser sign-in promptly rejects its waiter', async () => {
   const oauth=new McpOAuth('cancel',vault(),true,async()=>{});

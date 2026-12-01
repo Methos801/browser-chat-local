@@ -1,7 +1,11 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { runEffect, EffectNotStarted } from './runControl';
+import type { InvocationContext } from './invocation';
 import { readFileSync,writeFileSync,renameSync,mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Tool } from './registry';
@@ -9,19 +13,21 @@ import type { McpServerInput,McpServerView } from '../features';
 import type { SecretStore } from '../store/secrets';
 import { identifyConnector,splitConnectionUrl,placeholderSecret } from '../connectors';
 import { McpOAuth } from '../services/mcpOAuth';
+import { connectorFetch } from '../services/connectorFetch';
 export interface McpServerConfig {
  transport:'stdio'|'sse'|'http';command?:string;args?:string[];url?:string;
  env?:Record<string,string>;headers?:Record<string,string>;enabled?:boolean;timeout?:number;oauth?:boolean;provider?:string;
 }
 export interface McpConfig {servers:Record<string,McpServerConfig>;max_tool_calls?:number;default_timeout?:number;}
 export class McpManager {
+ private activeCall = new AsyncLocalStorage<{context:InvocationContext; live:()=>boolean; transmitted:boolean}>();
  private config:McpConfig|null=null;
  private live=new Map<string,Client>();
  private pending=new Set<Client>();
  private authorizing=new Set<McpOAuth>();
  private generation=0;
  private views=new Map<string,McpServerView>();
- constructor(private readonly configPath:string,private options:{secrets?:SecretStore;openExternal?:(url:string)=>Promise<void>;runner?:(command:string,args:string[],env:Record<string,string>)=>{command:string;args:string[];env:Record<string,string>;cwd?:string}}={}){}
+ constructor(private readonly configPath:string,private options:{secrets?:SecretStore;onAccountChange?:(name:string)=>void;openExternal?:(url:string)=>Promise<void>;runner?:(command:string,args:string[],env:Record<string,string>)=>{command:string;args:string[];env:Record<string,string>;cwd?:string}}={}){}
  getConfig():McpConfig|null{return this.config;}
  loadConfig():McpConfig|null {
   try {const parsed=JSON.parse(readFileSync(this.configPath,'utf8'));this.config=parsed&&typeof parsed.servers==='object'&&!Array.isArray(parsed.servers)&&parsed.servers?parsed:null;}
@@ -31,10 +37,14 @@ export class McpManager {
   if(this.options.secrets)for(const [name,server] of Object.entries(this.config?.servers??{})){
    if(!server||typeof server!=='object')continue;
    const secret=this.secret(name);
+   const previous = structuredClone(secret);
    try{if(server.url){const parsed=splitConnectionUrl(server.url);if(parsed.url!==server.url){secret.query={...secret.query,...parsed.query};if(parsed.token){secret.token=parsed.token;server.oauth=false;}server.url=parsed.url;migrated=true;}}}catch{}
    if(server.env&&Object.keys(server.env).length){secret.env={...server.env,...secret.env};delete server.env;migrated=true;}
    if(server.headers&&Object.keys(server.headers).length){secret.headers={...server.headers,...secret.headers};delete server.headers;migrated=true;}
-   if(migrated)this.options.secrets.set(`mcp:${name}`,JSON.stringify(secret));
+   if(!isDeepStrictEqual(previous, secret)){
+    this.options.onAccountChange?.(name);
+    this.options.secrets.set(`mcp:${name}`,JSON.stringify(secret));
+   }
   }
   if(migrated)this.write();return this.config;
  }
@@ -54,6 +64,7 @@ export class McpManager {
   const cfg=this.config??this.loadConfig()??{servers:{}};
   const prior=cfg.servers[input.name];
   let secret=this.secret(input.name);
+  const priorSecret = structuredClone(secret);
   const parsed=input.transport!=='stdio'?splitConnectionUrl(input.url!):undefined;
   if(parsed)input={...input,url:parsed.url,token:parsed.token??input.token,oauth:parsed.token||Object.keys(parsed.query).length?false:input.oauth};
   const sameEndpoint=!!prior&&prior.transport===input.transport&&(input.transport==='stdio'?(prior.command===input.command&&JSON.stringify(prior.args??[])===JSON.stringify(input.args??[])):prior.url===input.url);
@@ -62,13 +73,14 @@ export class McpManager {
   if(prior&&(!sameEndpoint||changedMode)){
    secret={};for(const part of ['tokens','client','redirect'])this.options.secrets?.delete(`oauth:${input.name}:${part}`);
   }
-  if(parsed)secret.query={...secret.query,...parsed.query};
+  if(parsed && Object.keys(parsed.query).length)secret.query={...secret.query,...parsed.query};
   if(input.transport==='stdio'&&sameEndpoint&&prior?.env)secret.env={...prior.env,...secret.env};
   if(input.env)secret.env={...secret.env,...input.env};
   if(input.token?.trim()){secret.token=input.token.trim();for(const key of Object.keys(secret.headers??{}))if(/authorization|api[-_]?key/i.test(key))delete secret.headers![key];}
   else if(migratedTavily&&!placeholderSecret(migratedTavily))secret.token=migratedTavily;
   if(input.oauth){delete secret.token;delete secret.query;}
   if((Object.keys(secret.env??{}).length||Object.keys(secret.query??{}).length||secret.token)&&!this.options.secrets)throw Error('Credential storage is not available.');
+  if(!isDeepStrictEqual(priorSecret, secret) || changedMode) this.options.onAccountChange?.(input.name);
   this.options.secrets?.set(`mcp:${input.name}`,JSON.stringify(secret));
   cfg.servers[input.name]={transport:input.transport,command:input.command,args:input.args??[],url:input.url,enabled:input.enabled!==false,timeout:Math.min(120,Math.max(5,input.timeout??30)),oauth:!!input.oauth,provider:input.provider};
   this.config=cfg;this.write();this.views.delete(input.name);
@@ -95,7 +107,11 @@ export class McpManager {
    this.pending.add(client);
    let provider:McpOAuth|undefined;
    try{
-    if(server.oauth&&this.options.secrets){provider=new McpOAuth(name,this.options.secrets,name===interactiveName,this.options.openExternal??(async()=>{throw Error('Browser sign-in is unavailable');}));this.authorizing.add(provider);await provider.listen();}
+    if(server.oauth&&this.options.secrets){provider=new McpOAuth(name,this.options.secrets,name===interactiveName,async url=>{
+      if(!this.options.openExternal)throw Error('Browser sign-in is unavailable');
+      this.options.onAccountChange?.(name);
+      await this.options.openExternal(url);
+    });this.authorizing.add(provider);await provider.listen();}
     let transport=this.transport(name,server,provider);
     try{await withTimeout(client.connect(transport),timeoutMs,`connect to ${name}`);}
     catch(error){
@@ -106,6 +122,8 @@ export class McpManager {
      await withTimeout(client.connect(transport),timeoutMs,`connect to ${name}`);
     }
     const listed=await withTimeout(client.listTools(undefined,{timeout:timeoutMs}),timeoutMs,`list tools from ${name}`);
+    const implementation=client.getServerVersion();
+    if(implementation)view.implementation={name:implementation.name,version:implementation.version};
     this.live.set(name,client);view.status='connected';view.tools=listed.tools.map(t=>({name:t.name,description:t.description??t.name}));view.message=`Connected · ${listed.tools.length} tools`;
     client.onclose=()=>{if(this.views.get(name)===view){view.status='unavailable';view.message='Disconnected. Choose Reconnect.';}};
     for(const tool of listed.tools)all.push(this.wrapTool(name,client,timeoutMs,tool));
@@ -131,30 +149,51 @@ export class McpManager {
  private safeError(name:string,error:any):string{let message=String(error?.message??error).slice(0,500);const secret=this.secret(name);for(const value of [...Object.values(secret.env??{}),...Object.values(secret.query??{}),...Object.values(secret.headers??{}),secret.token])if(value)message=message.split(value).join('[hidden]');return message;}
  private transport(name:string,server:McpServerConfig,provider?:McpOAuth){
   const secret=this.secret(name);const remoteUrl=server.url?new URL(server.url):undefined;for(const [key,value] of Object.entries(secret.query??{}))remoteUrl?.searchParams.set(key,value);const headers={...server.headers,...secret.headers,...(!server.oauth&&secret.token?{Authorization:`Bearer ${secret.token}`}:{})};
-  if(server.transport==='http')return new StreamableHTTPClientTransport(remoteUrl!,{authProvider:provider,requestInit:{headers}});
-  if(server.transport==='sse')return new SSEClientTransport(remoteUrl!,{requestInit:{headers}});
+  if(remoteUrl){
+   const transportFetch = connectorFetch(remoteUrl,headers);
+   const checkedFetch = async (url:string|URL, init?:RequestInit) => {
+    const call = this.activeCall.getStore();
+    if(!call) return transportFetch(url,init);
+    call.context.control?.assertLive();
+    if(!call.live())throw new EffectNotStarted("Connector permission changed.");
+    if(new URL(url).origin!==remoteUrl.origin || call.transmitted) throw Error("Reconnect the server before issuing another connector request.");
+    call.transmitted = true;
+    const signals=[call.context.signal,init?.signal].filter((s):s is AbortSignal=>s!=null);
+    const response = await transportFetch(url,{...init,signal:AbortSignal.any(signals)});
+    if (response.status === 401 || response.status === 403) {
+     await response.body?.cancel();
+     throw new EffectNotStarted("Connector authorization was rejected. Reconnect the server to continue.");
+    }
+    return response;
+   };
+   const options={fetch:checkedFetch,requestInit:{headers,redirect:'error' as const}};
+   if(server.transport==='http')return new StreamableHTTPClientTransport(remoteUrl,{...options,authProvider:provider});
+   if(server.transport==='sse')return new SSEClientTransport(remoteUrl,options);
+  }
   if(!server.command)throw Error('Local server command is missing.');
-  const runtime=this.options.runner?.(server.command,server.args??[],fullEnv({...server.env,...secret.env}))??{command:server.command,args:server.args??[],env:fullEnv({...server.env,...secret.env})};
+  const env={...getDefaultEnvironment(),...server.env,...secret.env};
+  const runtime=this.options.runner?.(server.command,server.args??[],env)??{command:server.command,args:server.args??[],env};
   const transport=new StdioClientTransport({...runtime,stderr:'pipe'});
   transport.stderr?.on('data',()=>{});return transport;
  }
  private wrapTool(name:string,client:Client,timeout:number,tool:{name:string;description?:string;inputSchema?:unknown}):Tool{
-  return {name:`mcp__${name}__${tool.name}`,description:`[MCP:${name}] ${tool.description??tool.name}`,parameters:tool.inputSchema&&typeof tool.inputSchema==='object'?tool.inputSchema as Record<string,unknown>:{type:'object',properties:{}},handler:async args=>{
-   const result=await client.callTool({name:tool.name,arguments:args},undefined,{timeout}) as {content?:unknown;isError?:boolean};return flattenContent(result.content,result.isError).slice(0,20000);
+  const operation = `mcp__${name}__${tool.name}`;
+  return {name:operation,accountsForDispatch:true,description:`[MCP:${name}] ${tool.description??tool.name}`,parameters:tool.inputSchema&&typeof tool.inputSchema==='object'?tool.inputSchema as Record<string,unknown>:{type:'object',properties:{}},handler:async (args,context)=>{
+   const live=()=>this.live.get(name)===client && this.config?.servers[name]?.enabled!==false && context.allows(operation,args);
+   if(!live())throw new EffectNotStarted('The connector is no longer available.');
+   const url=this.config?.servers[name]?.url;
+   return runEffect(context.control,{kind:"connector",operation,destination:url?new URL(url).origin:"local connector",external:true,authorize:live},async()=>{
+    const dispatch=async()=>{
+     const result=await client.callTool({name:tool.name,arguments:args},undefined,{timeout,signal:context.signal}) as {content?:unknown;isError?:boolean};
+     return flattenContent(result.content,result.isError).slice(0,20000);
+    };
+    return context.control ? this.activeCall.run({context,live,transmitted:false},dispatch) : dispatch();
+   });
   }};
  }
 }
 
 /* ------------------------------ helpers ------------------------------- */
-
-/** process.env values are `string | undefined`; the transport wants plain strings. */
-function fullEnv(extra?: Record<string, string>): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) env[k] = v;
-  }
-  return { ...env, ...(extra ?? {}) };
-}
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {

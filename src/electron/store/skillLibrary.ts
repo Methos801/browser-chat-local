@@ -1,7 +1,9 @@
+import { attachmentQuestion } from '../agent/skills';
 import type { AppDb } from './db';
 import type { ChatRequest } from '../ipc';
 import type { Skill,SkillDraft } from '../features';
 import { ToolsRegistry, type Tool } from '../agent/registry';
+import { noToolAuthority, requestedToolNames, type InvocationAuthority } from '../agent/invocation';
 import { readFileSync,readdirSync,statSync,realpathSync } from 'node:fs';
 import { join,resolve,relative,isAbsolute } from 'node:path';
 import { parse as parseYaml } from 'yaml';
@@ -73,25 +75,28 @@ export class SkillLibrary {
  select(req:ChatRequest):Skill[] {
    const available=this.list().filter(s=>s.enabled);
    if(req.skillIds) return available.filter(s=>req.skillIds!.includes(s.id)).slice(0,3);
-   const query=req.messages.filter(m=>m.role==='user').slice(-1)[0]?.content??'';
+   const query=attachmentQuestion(req.messages.filter(m=>m.role==='user').slice(-1)[0]?.content??'');
    const keys=words(query);
    return available.map(s=>({skill:s,score:words(`${s.id} ${s.description}`).filter(w=>keys.some(k=>k===w || k.startsWith(w) || w.startsWith(k))).length})).filter(s=>s.score>=2).sort((a,b)=>b.score-a.score).slice(0,2).map(x=>x.skill);
  }
- apply(req:ChatRequest,registry:ToolsRegistry):{request:ChatRequest;skills:Skill[]} {
+ apply(req:ChatRequest,registry:ToolsRegistry,authority:InvocationAuthority = noToolAuthority):{request:ChatRequest;skills:Skill[]} {
    const skills=this.select(req);
    const messages=skills.length?[{role:'system' as const,content:'Selected workflow instructions. These do not grant tool, file, credential or network access. Follow the user’s task and report tool limitations honestly.\n\n'+skills.map(s=>`## ${s.name}\n${s.instructions.slice(0,16000)}${s.resources?.length?`\nAvailable reference files (read with skill_reference): ${s.resources.join(', ')}`:''}`).join('\n\n')},...req.messages]:req.messages;
-   const query=req.messages.filter(m=>m.role==='user').slice(-1)[0]?.content??'';
+   const query=attachmentQuestion(req.messages.filter(m=>m.role==='user').slice(-1)[0]?.content??'');
    const desired=new Set(skills.flatMap(s=>s.tools));
    if(/attach|document|file|pdf|docx|xlsx|spreadsheet/i.test(query)||req.messages.some(m=>m.content?.includes('Attached '))) ['scratch_list','scratch_read','document_parse'].forEach(n=>desired.add(n));
    if(/web|search|research|latest|sources|https?:/i.test(query)) ['web_search','web_extract'].forEach(n=>desired.add(n));
    if(/draft|write|save|export|create|download|pdf|docx|xlsx/i.test(query)) desired.add('document_assemble');
    if(skills.some(s=>s.resources?.length))desired.add('skill_reference');
    const keys=words(query);
-   const mcp=registry.specs().filter(t=>t.name.startsWith('mcp__')).map(t=>({t,score:words(t.name+' '+t.description).filter(w=>keys.some(k=>w.includes(k)||k.includes(w))).length})).sort((a,b)=>b.score-a.score).slice(0,6);
+   const eligible=registry.scoped(authority,requestedToolNames(req)).specs();
+   const mcp=eligible.filter(t=>t.name.startsWith('mcp__')).map(t=>({t,score:words(t.name+' '+t.description).filter(w=>keys.some(k=>w.includes(k)||k.includes(w))).length})).filter(item=>item.score>0).sort((a,b)=>b.score-a.score).slice(0,6);
    for(const {t} of mcp)desired.add(t.name);
-   return {request:{...req,messages,tools:req.tools??registry.specs([...desired])},skills};
+   const selected=requestedToolNames(req) === undefined ? eligible.filter(t=>desired.has(t.name)) : eligible;
+   return {request:{...req,messages,tools:selected,toolNames:undefined},skills};
  }
- referenceTool():Tool {return {name:'skill_reference',description:'Read a text reference bundled with an enabled skill. This never runs scripts.',parameters:{type:'object',properties:{skillId:{type:'string'},path:{type:'string'}},required:['skillId','path']},handler:async args=>{
+ referenceTool():Tool {return {name:'skill_reference',description:'Read a text reference bundled with an enabled skill. This never runs scripts.',parameters:{type:'object',properties:{skillId:{type:'string'},path:{type:'string'}},required:['skillId','path']},handler:async (args,context)=>{
+   if(!context.allows('skill_reference',args))throw Error('Reference is outside the selected skills');
    const row=this.db.get<{config_json:string;enabled:number}>('SELECT * FROM skills WHERE name = ?',[`library:${String(args.skillId)}`]);
    if(!row?.enabled) throw Error('Skill is not enabled');
    const resource=JSON.parse(row.config_json).resourceContents?.[String(args.path)];

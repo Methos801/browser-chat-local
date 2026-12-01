@@ -6,8 +6,9 @@
  * results are sent back as {type:"tool_result", ...}.
  */
 
+import { ModelResponseError } from "../agent/runControl";
 import { sseData } from "./sse";
-import { extractText,extractToolCalls } from "./adapter";
+import { MAX_TOOL_CALLS_PER_ROUND,finishModelAnswer,fetchModelCatalog,boundedText,extractText,extractToolCalls,generationParameters,submitModel } from "./adapter";
 import type { ProtocolAdapter } from "./adapter";
 import type { ChatEvent, ChatMessage, ChatRequest, ModelInfo, ToolCallPart } from "../ipc";
 
@@ -19,80 +20,71 @@ export class AnthropicAdapter implements ProtocolAdapter {
     private readonly apiKey: string,
   ) {}
 
-  private get url() {
+  get inferenceEndpoint():string {
     return `${this.baseUrl.replace(/\/$/, "")}/messages`;
   }
 
-  async listModels(): Promise<ModelInfo[]> {
-    // Anthropic exposes models at /models (or /v1/models).
-    const res = await fetch(`${this.baseUrl.replace(/\/$/, "")}/models`, {
-      headers: this.authHeaders(),
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!res.ok) return [];
-    const data: any = await res.json().catch(() => ({}));
-    const items: any[] = data.data ?? [];
-    return items.filter((m: any) => !/embed/i.test(m.id ?? "")).map((m: any) => ({ id: m.id, name: m.name ?? m.id, contextWindow: m.context }));
+  listModels(): Promise<ModelInfo[]> {
+    return fetchModelCatalog(this.baseUrl, this.kind, this.authHeaders());
   }
 
-  async chat(req: ChatRequest, emit: (e: ChatEvent) => void): Promise<ChatMessage> {
+  private requestBody(req:ChatRequest) {
     const body: any = {
       model: req.modelId,
       messages: this.buildMessages(req.messages),
       system: this.buildSystem(req.messages),
       stream: true,
       max_tokens: 1024,
-      ...req.params,
+      ...generationParameters(req.params),
     };
-    delete body.timeout;
-    // Prefer full schemas from the ToolsRegistry; fall back to legacy
-    // bare names (stub schema) for backward compatibility.
     if (req.tools && req.tools.length) {
       body.tools = req.tools.map((t) => ({
         name: t.name,
         description: t.description,
         input_schema: t.parameters,
       }));
-    } else if (req.toolNames && req.toolNames.length) {
-      body.tools = req.toolNames.map((name) => ({ name, description: name, input_schema: { type: "object", properties: {} } }));
     }
 
-    let res = await fetch(this.url, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...this.authHeaders() },
-      body: JSON.stringify(body),
-      signal: AbortSignal.any([...(req.signal ? [req.signal] : []), AbortSignal.timeout((req.params?.timeout as number) ?? 120000)]),
-    });
+    return body;
+  }
+  serializedRequestBytes(req:ChatRequest):number {return Buffer.byteLength(JSON.stringify(this.requestBody(req)));}
+  async chat(req: ChatRequest, emit: (e: ChatEvent) => void, onToolsDisabled?: () => void,onReportedModel?:(id:string)=>void): Promise<ChatMessage> {
+    const body=this.requestBody(req);
+    return submitModel(req, this.inferenceEndpoint, {"content-type":"application/json", ...this.authHeaders()}, body,
+      (response, observe) => this.readResponse(response, event => {
+        req.control?.assertLive();
+        req.signal?.throwIfAborted();
+        emit(event);
+      }, observe, !!req.control),
+      () => {
+        onToolsDisabled?.();
+        delete body.tools;
+        delete body.tool_choice;
+        const notice = "This model cannot use tools. Answer only from the supplied text and state any resulting limitation. Never claim a tool or file operation was performed.";
+        body.system = (body.system ?? "") + "\n" + notice;
+        emit({type:"status", message:"This model cannot use tools; continuing with the supplied text…"});
+      },onReportedModel);
+  }
 
-    if(!res.ok && res.status===400 && body.tools) {
-      const detail=await res.clone().text();
-      if(/tool/i.test(detail) && /not support|unsupported|does not|no tool|incompatible|template/i.test(detail)) {
-        delete body.tools;delete body.tool_choice;
-        const notice='This model cannot use tools. Answer only from the supplied text and state any resulting limitation. Never claim a tool or file operation was performed.';
-        body.system=(body.system??"")+"\n"+notice;
-        emit({type:'status',message:'This model cannot use tools; continuing with the supplied text…'});
-        res=await fetch(this.url,{method:'POST',headers:{'content-type':'application/json',...this.authHeaders()},body:JSON.stringify(body),signal:AbortSignal.any([...(req.signal?[req.signal]:[]),AbortSignal.timeout((req.params?.timeout as number)??120000)])});
-      }
-    }
-    if (!res.ok || !res.body) {
-      const err = await res.text().catch(() => "");
-      throw new Error(`chat failed ${res.status}: ${err.slice(0, 300)}`);
-    }
-
+  private async readResponse(res: Response, emit: (event:ChatEvent) => void, observe: (block:any) => void, managed: boolean): Promise<ChatMessage> {
     if(res.headers.get('content-type')?.includes('application/json')) {
-      const raw=await res.json();const text=extractText(raw),calls=extractToolCalls(raw);
+      const raw=JSON.parse(await boundedText(res, 16 * 1024 * 1024));observe(raw);const text=extractText(raw),calls=extractToolCalls(raw);
       if(text)emit({type:'token',text});for(const call of calls)emit({type:'tool_call',call});
-      if(!text&&!calls.length)throw Error('The server returned no answer. Try reconnecting or choosing another model.');
-      return {role:'assistant',content:text,toolCalls:calls.length?calls:undefined};
+      return finishModelAnswer(text,calls,raw.stop_reason==="max_tokens",!!raw.content?.some((b:any)=>b.type==="thinking"));
     }
     let fullText = "";
     const toolCalls: ToolCallPart[] = [];
     let reasoningReported=false;
+    let finished=false;
+    let limited=false;
     const blockCalls = new Map<number, number>();
     const inputs = new Map<number, string>();
-    for await (const data of sseData(res.body)) {
-        if (data === "[DONE]") break;
+    for await (const data of sseData(res.body!)) {
+        if (data === "[DONE]") { finished = true; break; }
         const json = safeParse(data);
+        observe(json);
+        if(json?.delta?.stop_reason==="max_tokens"||json?.stop_reason==="max_tokens")limited=true;
+        if (json?.type === "message_stop" || json?.type === "message") finished = true;
         if (!json) continue;
         if (json.type === "error") throw new Error(json.error?.message ?? "Backend stream error");
 
@@ -115,25 +107,23 @@ export class AnthropicAdapter implements ProtocolAdapter {
         } else if (json.type === "content_block_start") {
           const block = json.content_block;
           if (block?.type === "tool_use") {
+            if (toolCalls.length >= MAX_TOOL_CALLS_PER_ROUND) throw Error("Too many tool calls in a single response.");
             blockCalls.set(json.index,toolCalls.length);
-            toolCalls.push({ id: block.id, name: block.name, arguments: block.input ?? "" });
-            emit({ type: "tool_call", call: { id: block.id, name: block.name, arguments: block.input ?? {} } });
+            toolCalls.push({ id: block.id, name: block.name, arguments: block.input && typeof block.input === "object" ? block.input : "" });
+            emit({ type: "tool_call", call: { id: block.id, name: block.name, arguments: block.input && typeof block.input === "object" ? block.input : "" } });
           }
         } else if (json.type === "message") {
           // Final message: capture any trailing tool_use not streamed.
           for (const block of json.content ?? []) {
             if (block.type === "tool_use" && !toolCalls.some((t) => t.id === block.id)) {
-              toolCalls.push({ id: block.id, name: block.name, arguments: block.input ?? {} });
+              toolCalls.push({ id: block.id, name: block.name, arguments: block.input && typeof block.input === "object" ? block.input : "" });
             }
           }
         }
     }
 
-    if(!fullText.trim()&&!toolCalls.length){
-      const error:any=new Error(reasoningReported?'The model used its response allowance while reasoning without finishing an answer. Try a shorter request or another model.':'The server ended the response without an answer. Try again or reconnect.');
-      if(reasoningReported)error.code='REASONING_BUDGET';throw error;
-    }
-    return { role: "assistant", content: fullText, toolCalls: toolCalls.length ? toolCalls : undefined };
+    if (managed && !finished) throw new ModelResponseError("The model connection closed before the reply finished.");
+    return finishModelAnswer(fullText,toolCalls,limited,reasoningReported && finished);
   }
 
   private buildMessages(messages: ChatMessage[]): any[] {
