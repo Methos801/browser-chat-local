@@ -20,6 +20,10 @@ export class ToolsRegistry {
     return true;
   }
 
+  remove(names: readonly string[]): void {
+    for (const name of names) this.tools.delete(name);
+  }
+
   removePrefix(prefix: string): void {
     for (const name of this.tools.keys()) if (name.startsWith(prefix)) this.tools.delete(name);
   }

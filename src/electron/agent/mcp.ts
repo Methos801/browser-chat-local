@@ -34,7 +34,7 @@ export class McpManager {
  private authorizing=new Set<McpOAuth>();
  private generation=0;
  private views=new Map<string,McpServerView>();
- constructor(private readonly configPath:string,private options:{secrets?:SecretStore;onAccountChange?:(name:string)=>void;openExternal?:(url:string)=>Promise<void>;runner?:(command:string,args:string[],env:Record<string,string>)=>{command:string;args:string[];env:Record<string,string>;cwd?:string}}={}){}
+ constructor(private readonly configPath:string,private options:{secrets?:SecretStore;onAccountChange?:(name:string)=>void;onConnectionInvalidated?:(operations:string[])=>void;openExternal?:(url:string)=>Promise<void>;runner?:(command:string,args:string[],env:Record<string,string>)=>{command:string;args:string[];env:Record<string,string>;cwd?:string}}={}){}
  getConfig():McpConfig|null{return this.config;}
  initializeConfig(defaultBytes:()=>Buffer|string):void {
   this.loadConfig();
@@ -60,23 +60,23 @@ export class McpManager {
   try {const parsed=raw&&JSON.parse(raw.toString('utf8'));next=parsed&&typeof parsed.servers==='object'&&!Array.isArray(parsed.servers)&&parsed.servers?parsed:null;}
   catch{next=null;}
   // Import credentials from older config files into the existing vault before showing a row.
-  let migrated=false;
+  const migrated=new Set<string>();
   const changes=new Map<string,string|undefined>();
   const changedAccounts:string[]=[];
   if(this.options.secrets)for(const [name,server] of Object.entries(next?.servers??{})){
    if(!server||typeof server!=='object')continue;
    const secret=this.secret(name);
    const previous = structuredClone(secret);
-   try{if(server.url){const parsed=splitConnectionUrl(server.url);if(parsed.url!==server.url){secret.query={...secret.query,...parsed.query};if(parsed.token){secret.token=parsed.token;server.oauth=false;}server.url=parsed.url;migrated=true;}}}catch{}
-   if(server.env&&Object.keys(server.env).length){secret.env={...server.env,...secret.env};delete server.env;migrated=true;}
-   if(server.headers&&Object.keys(server.headers).length){secret.headers={...server.headers,...secret.headers};delete server.headers;migrated=true;}
+   try{if(server.url){const parsed=splitConnectionUrl(server.url);if(parsed.url!==server.url){secret.query={...secret.query,...parsed.query};if(parsed.token){secret.token=parsed.token;server.oauth=false;}server.url=parsed.url;migrated.add(name);}}}catch{}
+   if(server.env&&Object.keys(server.env).length){secret.env={...server.env,...secret.env};delete server.env;migrated.add(name);}
+   if(server.headers&&Object.keys(server.headers).length){secret.headers={...server.headers,...secret.headers};delete server.headers;migrated.add(name);}
    if(!isDeepStrictEqual(previous, secret)){
     changedAccounts.push(name);
     changes.set(`mcp:${name}`,JSON.stringify(secret));
     changes.set(accountKey(name),randomUUID());
    }
   }
-  if(migrated)this.commitConfig(next!,changes);
+  if(migrated.size)this.commitConfig(next!,[...migrated],changes);
   else this.config=next;
   for(const name of changedAccounts)this.options.onAccountChange?.(name);
   return this.config;
@@ -119,7 +119,7 @@ export class McpManager {
   const accountChanged=!sameEndpoint||changedMode||!isDeepStrictEqual(priorSecret,secret);
   if(accountChanged)changes.set(accountKey(input.name),randomUUID());
   const server:McpServerConfig={transport:input.transport,command:input.command,args:input.args??[],url:input.url,enabled:input.enabled!==false,timeout:Math.min(120,Math.max(5,input.timeout??30)),oauth:!!input.oauth,provider:input.provider};
-  this.commitConfig({...cfg,servers:{...cfg.servers,[input.name]:server}},changes);
+  this.commitConfig({...cfg,servers:{...cfg.servers,[input.name]:server}},[input.name],changes);
   this.views.delete(input.name);
   if(accountChanged)this.options.onAccountChange?.(input.name);
  }
@@ -130,13 +130,13 @@ export class McpManager {
   delete servers[name];
   const changes=new Map<string,string|undefined>([[`mcp:${name}`,undefined],[accountKey(name),randomUUID()]]);
   for(const part of ['tokens','client','redirect'])changes.set(`oauth:${name}:${part}`,undefined);
-  this.commitConfig({...cfg,servers},changes);
+  this.commitConfig({...cfg,servers},[name],changes);
   this.views.delete(name);
  }
  toggle(name:string,enabled:boolean):void {
   const cfg=this.loadConfig(),server=cfg?.servers[name];
   if(!cfg||!server)throw Error('Server not found');
-  this.commitConfig({...cfg,servers:{...cfg.servers,[name]:{...server,enabled}}});
+  this.commitConfig({...cfg,servers:{...cfg.servers,[name]:{...server,enabled}}},[name]);
   this.views.delete(name);
  }
  async connectAll(onStatus?:(message:string)=>void,interactiveName?:string,onlyName?:string):Promise<Tool[]> {
@@ -188,7 +188,14 @@ export class McpManager {
   return generation===this.generation?all:[];
  }
  cancelSignIn():void{for(const provider of this.authorizing)provider.close();}
- async disconnect(name:string):Promise<void>{await this.live.get(name)?.close().catch(()=>{});this.live.delete(name);}
+ operationNames(name:string):string[]{
+  return this.views.get(name)?.tools.map(tool=>`mcp__${name}__${tool.name}`)??[];
+ }
+ async disconnect(name:string):Promise<void>{
+  const client=this.live.get(name);
+  this.live.delete(name);
+  await client?.close().catch(()=>{});
+ }
  async close():Promise<void>{this.generation++;this.cancelSignIn();await Promise.all([...new Set([...this.live.values(),...this.pending])].map(c=>c.close().catch(()=>{})));this.live.clear();this.pending.clear();}
  private configBytes():Buffer|null {
   try{return readFileSync(this.configPath);}
@@ -231,7 +238,7 @@ export class McpManager {
   }else syncDirectory(dirname(this.configPath));
   this.clearJournal(vault,journalKey,raw);
  }
- private commitConfig(next:McpConfig,changes=new Map<string,string|undefined>()):void {
+ private commitConfig(next:McpConfig,affected:readonly string[],changes=new Map<string,string|undefined>()):void {
   mkdirSync(dirname(this.configPath),{recursive:true});
   const temp=this.configPath+'.'+randomUUID()+'.tmp';
   const bytes=JSON.stringify(next,null,2);
@@ -277,6 +284,13 @@ export class McpManager {
   try{syncDirectory(dirname(this.configPath));}
   catch(error){
    this.config=null;
+   // The settings were replaced even though the save cannot be acknowledged.
+   for(const name of affected){
+    const operations=this.operationNames(name);
+    this.views.delete(name);
+    void this.disconnect(name);
+    this.options.onConnectionInvalidated?.(operations);
+   }
    throw error;
   }
   this.config=next;

@@ -221,6 +221,65 @@ async function check(name, fn) { try { await fn(); passed++; console.log('PASS '
    }
   } finally {await recovered.close();}
  });
+ await check('connector reload retires only the affected live grants after a post-rename sync failure', async () => {
+  const tag=count++,file=path.join(dir,`${tag}.json`),dbPath=path.join(dir,`${tag}.sqlite`);
+  const db=await new AppDb(dbPath).open(),registry=new ToolsRegistry();
+  const manager=new McpManager(file,{secrets:new SecretStore(db,testCodec()),onConnectionInvalidated:names=>registry.remove(names)});
+  const names=['sample','sample__other'],name='mcp__sample__echo',other='mcp__sample__other__echo';
+  const urls=['https://old.example/mcp','https://other.example/mcp'],replacement='https://new.example/mcp';
+  const save=(connector,url)=>manager.save({name:connector,transport:'http',url,token:'synthetic-fixture-key'});
+  const conversationId='fixture-chat',seen=[];
+  const policy=new ChatPolicy(new ChatAccessStore(db),{
+   servers:()=>manager.list(),schema:operation=>registry.specs([operation])[0],
+   generation:connector=>manager.accountGeneration(connector),nativeSearchGeneration:()=>undefined,conversationExists:()=>true,
+  });
+  const choice=operation=>policy.view(conversationId).operations.find(tool=>tool.name===operation);
+  const scope=()=>registry.scoped(policy.authority({conversationId}));
+  const fetch=global.fetch,syncDirectory=profileFiles.syncDirectory,rename=fs.renameSync;
+  global.fetch=async (input,init)=>{
+   if(init?.method!=='POST')return new Response(null,{status:405});
+   const request=JSON.parse(init.body);
+   if(request.id==null)return new Response(null,{status:202});
+   let result;
+   if(request.method==='initialize')result={protocolVersion:request.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}};
+   else if(request.method==='tools/list')result={tools:[{name:'echo',inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text']}}]};
+   else{
+    assert.equal(request.method,'tools/call');seen.push(new URL(String(input)).origin);
+    result={content:[{type:'text',text:'fixture answer'}]};
+   }
+   return Response.json({jsonrpc:'2.0',id:request.id,result});
+  };
+  try{
+   names.forEach((connector,index)=>save(connector,urls[index]));
+   for(const tool of await manager.connectAll())registry.register(tool);
+   const prior=choice(name).key,otherGrant=choice(other).key;
+   policy.update(conversationId,[prior,otherGrant],[]);
+   const existing=scope(),args={text:'fixture'};
+   fs.renameSync=(source,destination)=>{if(destination===file)throw Error('Synthetic connector rename failure');return rename(source,destination);};
+   assert.throws(()=>save(names[0],replacement),/Synthetic connector rename failure/);
+   fs.renameSync=rename;
+   assert.equal(choice(name).key,prior);assert.equal(await existing.invoke(name,args),'fixture answer');
+   profileFiles.syncDirectory=()=>{throw Error('Synthetic connector parent sync failure');};
+   assert.throws(()=>save(names[0],replacement),/Synthetic connector parent sync failure/);
+   profileFiles.syncDirectory=syncDirectory;
+   assert.equal(registry.has(name),false);assert.equal(registry.has(other),true);
+   assert.equal(manager.list().find(server=>server.name===names[0]).url,replacement);
+   assert.equal(choice(name),undefined);assert.equal(choice(other).key,otherGrant);
+   await assert.rejects(existing.invoke(name,args),/outside the current scope/);
+   await assert.rejects(scope().invoke(name,args),/outside the current scope/);
+   assert.equal(await existing.invoke(other,args),'fixture answer');
+   for(const tool of await manager.connectAll(undefined,undefined,names[0]))registry.register(tool);
+   const next=choice(name);
+   assert.equal(next.destination,'sample · https://new.example');assert.notEqual(next.key,prior);
+   assert.equal(next.allowed,false);
+   policy.update(conversationId,[next.key,otherGrant],[]);
+   assert.equal(await scope().invoke(name,args),'fixture answer');
+   assert.deepEqual(seen,['https://old.example','https://other.example','https://new.example']);
+  }finally{
+   global.fetch=fetch;profileFiles.syncDirectory=syncDirectory;fs.renameSync=rename;
+   await manager.close();await db.close();
+  }
+ });
  await check('session-only storage preserves the encrypted account at its saved endpoint', async () => {
   const tag=count++,file=path.join(dir,`${tag}.json`),dbPath=path.join(dir,`${tag}.sqlite`),codec=testCodec();
   const db=await new AppDb(dbPath).open();

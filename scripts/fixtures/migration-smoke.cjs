@@ -140,6 +140,48 @@ test('recovery exports remaining files when the active database is missing', asy
   }
 });
 
+test('the companion receipt survives a disk-full error copying the optional legacy snapshot', async t => {
+  for (const fullAfterCopy of [false, true]) {
+    await t.test(fullAfterCopy ? 'receipt cannot be updated' : 'receipt records the copy error', async t => {
+      const p = profile(t), out = profile(t);
+      await (await new AppDb(p.databasePath).open()).close();
+      fs.unlinkSync(p.databasePath);
+      const error = await rejected(p);
+      const dest = path.join(out.directory,'recovery-export');
+      const openSync = fs.openSync;
+      let copyFailed = false;
+      const fileOpen = t.mock.method(fs,'openSync',(file,flags,...rest) => {
+        const parts = typeof file === 'string' ? path.relative(dest,file).split(path.sep) : [];
+        if (flags === 'wx' && parts.length > 1 && parts[0].includes('legacy-v1-')) {
+          copyFailed = true;
+          throw Object.assign(Error('Synthetic ENOSPC during legacy snapshot copy'),{code:'ENOSPC'});
+        }
+        if (flags === 'wx' && fullAfterCopy && copyFailed && parts.length === 1 && parts[0].startsWith('.recovery-inventory-')) {
+          throw Object.assign(Error('Synthetic ENOSPC updating recovery receipt'),{code:'ENOSPC'});
+        }
+        return openSync(file,flags,...rest);
+      });
+      try { error.exportTo(dest); }
+      finally { fileOpen.mock.restore(); }
+
+      assert.ok(copyFailed);
+      const names = fs.readdirSync(dest);
+      const note = JSON.parse(fs.readFileSync(path.join(dest,names.find(name=>name.startsWith('recovery-inventory-')))));
+      assert.equal(note.missingDatabase,'browser-chat.sqlite');
+      assert.equal(note.legacySnapshot.status,'unavailable');
+      assert.match(note.legacySnapshot.reason,fullAfterCopy ? /was not recorded/ : /Synthetic ENOSPC/);
+      assert.equal(names.some(name=>name.startsWith('legacy-v1-')),false);
+      const incomplete = names.find(name=>name.startsWith('incomplete-legacy-v1-'));
+      assert.ok(incomplete);
+      if (!fullAfterCopy) assert.equal(note.legacySnapshot.incompleteDirectory,incomplete);
+      for (const name of ['mcp.config.json','scratch/minutes.md']) {
+        assert.deepEqual(fs.readFileSync(path.join(dest,name)),fs.readFileSync(path.join(p.directory,name)));
+      }
+      assert.equal(fs.existsSync(p.databasePath),false);
+    });
+  }
+});
+
 test('future and corrupt databases export their bytes without writing to the profile', async t => {
   for (const kind of ['future','corrupt','truncated']) {
     const p = profile(t), out = profile(t);

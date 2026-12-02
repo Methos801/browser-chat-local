@@ -16,7 +16,7 @@ export interface MigrationOptions {
 
 type RecoverySnapshot =
   | {status:"verified";directory:string;manifestHash:string;contents:ProfileInventory}
-  | {status:"unavailable";reason:string};
+  | {status:"unavailable";reason:string;incompleteDirectory?:string};
 
 export class ProfileRecoveryError extends Error {
   constructor(readonly kind: "future" | "corrupt" | "migration", readonly profilePath: string,
@@ -37,9 +37,21 @@ export class ProfileRecoveryError extends Error {
     verifyCopyEntries(destination, captured);
     const configCopy = captured.externalConfig ?? join(destination, relative(dirname(this.profilePath), this.configPath));
     equal(inventory(join(destination, basename(this.profilePath)), configCopy,undefined,!!captured.externalConfig,"recovery"), captured, "Recovery export verification failed");
-    const legacySnapshot = this.recoverSnapshot?.(destination);
     const note = join(destination, "recovery-inventory-" + randomUUID() + ".json");
-    writeAtomic(note, JSON.stringify({ format: 1, ...captured, legacySnapshot }, null, 2));
+    const saveInventory = (legacySnapshot?: RecoverySnapshot) =>
+      writeAtomic(note, JSON.stringify({ format: 1, ...captured, legacySnapshot }, null, 2));
+    if (!this.recoverSnapshot) {
+      saveInventory();
+      return;
+    }
+    // Publish the companion receipt while there is still room for it.
+    saveInventory({status:"unavailable",reason:"The optional legacy snapshot was not recorded."});
+    const legacySnapshot = this.recoverSnapshot(destination);
+    try { saveInventory(legacySnapshot); }
+    catch (error) {
+      // A full destination can prevent replacing the already published receipt.
+      if (legacySnapshot.status === "verified") throw error;
+    }
   }
 }
 
@@ -192,15 +204,24 @@ function recoverCompletedBackup(SQL: SqlJsStatic, databasePath: string, marker: 
     return {status:"unavailable",reason:error instanceof Error ? error.message : "Snapshot verification failed."};
   }
   const directory = "legacy-v1-" + randomUUID();
-  const target = join(destination,directory);
-  fs.mkdirSync(target,{mode:0o700});
-  const external = source.manifest.config.external;
-  const copied = inventory(source.backupDb,source.config,target,!!external);
-  equal(copied,source.manifest.contents,"The protected snapshot changed during recovery export");
-  verifyCopyEntries(target,copied);
-  const configCopy = external ?? join(target,source.manifest.config.local!);
-  equal(inventory(join(target,basename(databasePath)),configCopy,undefined,!!external),copied,"The copied snapshot failed verification");
-  return {status:"verified",directory,manifestHash:source.manifestHash,contents:copied};
+  const stagedDirectory = "incomplete-" + directory;
+  const target = join(destination,stagedDirectory);
+  let created = false;
+  try {
+    fs.mkdirSync(target,{mode:0o700});
+    created = true;
+    const external = source.manifest.config.external;
+    const copied = inventory(source.backupDb,source.config,target,!!external);
+    equal(copied,source.manifest.contents,"The protected snapshot changed during recovery export");
+    verifyCopyEntries(target,copied);
+    const configCopy = external ?? join(target,source.manifest.config.local!);
+    equal(inventory(join(target,basename(databasePath)),configCopy,undefined,!!external),copied,"The copied snapshot failed verification");
+    fs.renameSync(target,join(destination,directory));
+    return {status:"verified",directory,manifestHash:source.manifestHash,contents:copied};
+  } catch (error) {
+    return {status:"unavailable",reason:error instanceof Error ? error.message : "Snapshot copy failed.",
+      ...(created ? {incompleteDirectory:stagedDirectory} : {})};
+  }
 }
 
 export function matchedRollbackSource(SQL: SqlJsStatic, databasePath: string, config: string, pending?: Uint8Array) {

@@ -797,7 +797,16 @@ function registerIpc(mgr: ConnectionManager, scratch: ScratchPad) {
   const editable = () => {if(streams.size || busyConversations.size)throw Error("Finish or stop the active response before changing tools or context.");};
   const reloadTools = async (name:string,change:()=>void,interactiveName?:string) => {
     editable();if(mcpChanging)throw Error("A tool connection is already being updated.");mcpChanging=true;
-    try{await startupMcp;change();await mcp!.disconnect(name);registry.removePrefix(`mcp__${name}__`);for(const tool of await mcp!.connectAll(undefined,interactiveName,name))registry.register(tool);await db.flush();return mcp!.list();}
+    try{
+      await startupMcp;
+      const operations=mcp!.operationNames(name);
+      change();
+      await mcp!.disconnect(name);
+      registry.remove(operations);
+      for(const tool of await mcp!.connectAll(undefined,interactiveName,name))registry.register(tool);
+      await db.flush();
+      return mcp!.list();
+    }
     finally{mcpChanging=false;}
   };
   handle('listMcpServers',()=>mcp!.list());
@@ -1303,7 +1312,7 @@ app.whenReady().then(async () => {
   registry.register(library.referenceTool());
   registry.register({name:"machine_info",description:"Read the host computer's detected memory, chip and local-server capabilities.",parameters:{type:"object",properties:{}},handler:async()=>JSON.stringify(machine)});
 
-  mcp = new McpManager(configPath,{secrets,openExternal:url=>shell.openExternal(url),runner:localRunner(app.getPath("userData"))});
+  mcp = new McpManager(configPath,{secrets,onConnectionInvalidated:operations=>registry.remove(operations),openExternal:url=>shell.openExternal(url),runner:localRunner(app.getPath("userData"))});
   mcp.initializeConfig(()=>{
     const template = join(app.getAppPath(),"mcp.config.json");
     return existsSync(template) ? readFileSync(template) : '{"servers":{}}';
