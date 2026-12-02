@@ -52,6 +52,46 @@ async function fixture(t) {
   return f;
 }
 
+test('failed recap publication restores the prior value and permits a durable retry', async t => {
+  const f = await fixture(t);
+  const id = f.history.create('fixture', 'recap-fixture').id;
+  const branchId = f.history.snapshot(id).branchId;
+  const recapKey = 'branch-recap:' + JSON.stringify(id) + ':' + branchId;
+  const stored = () => f.db.get('SELECT value FROM meta WHERE key=?', [recapKey])?.value;
+  const req = () => ({conversationId:id, branchId, connectionId:'fixture', modelId:'recap-fixture', messages:f.history.load(id)});
+  for (const item of [user(decision), assistant('An optional note.'), user('Continue.')]) f.history.append(id,item);
+  await f.context.compact(req());
+  const original = stored();
+  for (const item of [assistant('Another optional note.'), user('Continue again.')]) f.history.append(id,item);
+  const flush = t.mock.method(f.db,'flush',async()=>{throw Error('Injected recap flush failure');});
+  try {
+    await assert.rejects(f.context.compact(req()), /Injected recap flush failure/);
+    assert.equal(stored(),original);
+  } finally { flush.mock.restore(); }
+  await f.context.compact(req());
+  const updated = stored();
+  assert.ok(JSON.parse(updated).cutoff > JSON.parse(original).cutoff);
+  await f.reopen();
+  assert.equal(stored(),updated);
+});
+
+test('failed recap publication leaves a newer replacement untouched', async t => {
+  const f = await fixture(t);
+  const id = f.history.create('fixture', 'recap-fixture').id;
+  const branchId = f.history.snapshot(id).branchId;
+  for (const item of [user(decision), assistant('An optional note.'), user('Continue.')]) f.history.append(id,item);
+  const flush = t.mock.method(f.db,'flush',async()=>{
+    f.context.clearBranch(id,branchId);
+    throw Error('Injected recap flush failure');
+  });
+  try {
+    await assert.rejects(f.context.compact({conversationId:id, branchId, connectionId:'fixture', modelId:'recap-fixture',
+      messages:f.history.load(id)}), /Injected recap flush failure/);
+    assert.equal(f.db.get('SELECT value FROM meta WHERE key=?',
+      ['branch-recap:' + JSON.stringify(id) + ':' + branchId]).value,'null');
+  } finally { flush.mock.restore(); }
+});
+
 test('A07 retains original decisions and exact tool exchanges through three cycles and restart', async t => {
   const f = await fixture(t);
   const requests = [];

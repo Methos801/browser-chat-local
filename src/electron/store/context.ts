@@ -201,8 +201,18 @@ export class ContextStore {
     checkCurrent();
     const next: SavedContext = {format: 2, cutoff, prefixHash: digest(prefix), scope: observed?.scope,
       sources: observed?.sources, keep, mode};
-    this.db.run('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)', [key, JSON.stringify(next)]);
-    await this.db.flush();
+    const candidate=JSON.stringify(next);
+    this.db.run('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)', [key,candidate]);
+    try {
+      await this.db.flush();
+    } catch (error) {
+      if(this.raw(key)===candidate){
+        if(raw===undefined)this.db.run('DELETE FROM meta WHERE key=?',[key]);
+        else this.db.run('UPDATE meta SET value=? WHERE key=?',[raw,key]);
+        await this.db.flush().catch(()=>{});
+      }
+      throw error;
+    }
     const {messages: _messages, ...result} = this.view(req.messages, next);
     return result;
   }

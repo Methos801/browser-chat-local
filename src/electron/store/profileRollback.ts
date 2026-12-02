@@ -277,15 +277,16 @@ export async function exportRollback(db: AppDb, dbPath: string, configPath: stri
     const draft = join(directory,"manifest.pending.json");
     writeAtomic(draft,manifest);
     if (hashed(readPhysical(draft)) !== hashed(manifest)) throw Error("Export manifest verification failed.");
-    unlinkSync(incomplete);
     renameSync(draft,join(directory,"manifest.json"));
     published = true;
+    syncDirectory(directory);
+    unlinkSync(incomplete);
     syncDirectory(directory);
     return {directory,legacyProfile,currentProfile,handoffPath};
   } catch (error) {
     try {
-      if (published) renameSync(join(directory,"manifest.json"),join(directory,"manifest.pending.json"));
       if (!entry(incomplete)) writeAtomic(incomplete,"This rollback export has not completed verification.\n");
+      if (published) renameSync(join(directory,"manifest.json"),join(directory,"manifest.pending.json"));
     } catch { /* An unavailable filesystem may retain only the uncommitted files. */ }
     throw Error("Rollback export is incomplete at " + directory + ". " + (error instanceof Error ? error.message : "Verification failed."));
   }

@@ -9,14 +9,18 @@ const {randomUUID} = require('node:crypto');
 function reportFailure(failure, directory = path.resolve(__dirname, '../../artifacts/desktop-errors')) {
   const record = {timestamp: new Date().toISOString(), ...failure};
   const file = path.join(directory, 'electron-' + record.pid + '-' + randomUUID() + '.json');
+  const staging = file + '.tmp';
+  let message;
   try {
     fs.mkdirSync(directory, {recursive:true});
-    fs.writeFileSync(file, JSON.stringify(record, null, 2) + '\n', {flag:'wx', mode:0o600});
-    fs.writeSync(2, 'Electron fixture failure saved to ' + file + '\n');
+    fs.writeFileSync(staging, JSON.stringify(record, null, 2) + '\n', {flag:'wx', mode:0o600});
+    fs.renameSync(staging, file);
+    message = 'Electron fixture failure saved to ' + file + '\n';
   } catch (error) {
-    fs.writeSync(2, 'Electron fixture failure without report file: ' + String(error) + '\n' + JSON.stringify(record) + '\n');
+    try { fs.rmSync(staging, {force:true}); } catch { /* Preserve the original failure. */ }
+    message = 'Electron fixture failure without report file: ' + String(error) + '\n' + JSON.stringify(record) + '\n';
   }
-  return file;
+  try { fs.writeSync(2, message); } catch { /* The fixture still exits with its original failure. */ }
 }
 
 function installElectronErrors(stage, directory) {

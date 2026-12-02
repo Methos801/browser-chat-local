@@ -2,6 +2,7 @@
 
 // Windows native A13 rollback drill. Build the current branch first. In a fresh Git archive of
 // 1e62e9280a949bf82fe3a818ddf8f74ec07d31d2, run npm ci, npm run build and electron-builder --win --x64 --dir.
+// Install dependencies in that archive itself. Reusing another checkout's node_modules can omit packaged transitive files.
 // Run: node scripts/p05-rollback-drill.cjs <old-source-directory> <old-unpacked-executable> [current-unpacked-executable]
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
@@ -39,6 +40,13 @@ function verifyLegacyPackage(sourceDir, executable) {
   const metadata = JSON.parse(asar.extractFile(app, 'package.json').toString());
   assert.equal(metadata.version, baseline.source.appVersion);
   assert.equal(metadata.main, 'dist/main.js');
+  // The pinned MCP SDK's startup dependencies must be inside the archived app.
+  for (const name of ['express', 'body-parser', 'mime-types']) {
+    assert.doesNotThrow(
+      () => asar.extractFile(app, path.join('node_modules', name, 'index.js')),
+      `The old package is missing ${name}. Run npm ci in the pinned source archive and rebuild its executable.`,
+    );
+  }
   const files = [...walk(sourceDir, 'dist').filter(file => file.endsWith('.js')),
     'src/ui/bundle.js', 'src/ui/index.html', 'src/ui/styles.css', 'mcp.config.json'];
   assert.equal(files.length, 32);
@@ -49,20 +57,28 @@ function verifyLegacyPackage(sourceDir, executable) {
     packagedFiles: files.length, executableSha256: sha(fs.readFileSync(executable)), asarSha256: sha(fs.readFileSync(app)) };
 }
 
-async function websocket(url) {
+async function websocket(url, startup) {
   const ws = new WebSocket(url);
   const pending = new Map();
   const observers = new Map();
   let sequence = 0;
   const disconnected = () => {
-    for (const { reject } of pending.values()) reject(Error('Packaged renderer disconnected.'));
+    const error = Error('Packaged renderer disconnected.');
+    for (const { reject } of pending.values()) reject(error);
+    for (const { reject } of observers.values()) reject(error);
     pending.clear();
+    observers.clear();
   };
-  ws.addEventListener('close', disconnected);
+  const close = () => {
+    disconnected();
+    ws.close();
+  };
+  ws.addEventListener('close', disconnected, { once: true });
   ws.addEventListener('message', message => {
     const packet = JSON.parse(message.data);
-    if(packet.method&&observers.has(packet.method)){
-      observers.get(packet.method)(packet.params);observers.delete(packet.method);
+    if (packet.method && observers.has(packet.method)) {
+      observers.get(packet.method).resolve(packet.params);
+      observers.delete(packet.method);
     }
     const call = pending.get(packet.id);
     if (!call) return;
@@ -70,15 +86,45 @@ async function websocket(url) {
     if (packet.error) call.reject(Error(packet.error.message));
     else call.resolve(packet.result);
   });
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', reject, { once: true });
-  });
-  return { close: () => ws.close(), once: method=>new Promise(resolve=>observers.set(method,resolve)), call: (method, params = {}) => new Promise((resolve, reject) => {
-    const id = ++sequence;
-    pending.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ method, params, id }));
-  }) };
+  const handshake = new AbortController();
+  try {
+    await new Promise((resolve, reject) => {
+      const options = { once: true, signal: handshake.signal };
+      const failed = () => reject(Error('Could not open the packaged renderer debugger.'));
+      ws.addEventListener('open', resolve, options);
+      ws.addEventListener('error', failed, options);
+      ws.addEventListener('close', failed, options);
+      startup.addEventListener('abort', () => reject(startup.reason), options);
+      if (startup.aborted) reject(startup.reason);
+    });
+  } catch (error) {
+    close();
+    throw error;
+  } finally {
+    handshake.abort();
+  }
+  return {
+    close,
+    once(method) {
+      const event = new Promise((resolve, reject) => {
+        assert.equal(ws.readyState, WebSocket.OPEN, 'The packaged renderer is disconnected.');
+        assert.ok(!observers.has(method), 'Already waiting for ' + method);
+        observers.set(method, { resolve, reject });
+      });
+      // Callers may arm an event before awaiting a command. Keep cancellation observable
+      // even when the command fails first and the caller never reaches the event await.
+      void event.catch(() => {});
+      return event;
+    },
+    call(method, params = {}) {
+      return new Promise((resolve, reject) => {
+        assert.equal(ws.readyState, WebSocket.OPEN, 'The packaged renderer is disconnected.');
+        const id = ++sequence;
+        ws.send(JSON.stringify({ method, params, id }));
+        pending.set(id, { resolve, reject });
+      });
+    },
+  };
 }
 
 // Drive a normal packaged executable. The debugger listens only on ephemeral loopback during this run.
@@ -95,13 +141,16 @@ async function withPackagedRenderer(executable, profile, callback, options={}) {
   });
   let diagnostic = '';
   const fatal = Promise.withResolvers();
+  const stopping = new AbortController();
   let closing = false, expectedClose = false, recorded = false;
   const record = (kind, message) => {
     if (closing || recorded) return;
     recorded = true;
     require('./fixtures/electron-errors.cjs').reportFailure({pid:child.pid, executable, stage:'Packaged ' + path.basename(dir),
       kind, message, stack:diagnostic.slice(-4000)});
-    fatal.reject(Error('Packaged test failed: ' + kind + ' (' + child.pid + ')'));
+    const failure = Error('Packaged test failed: ' + kind + ' (' + child.pid + '). ' + message);
+    fatal.reject(failure);
+    stopping.abort(failure);
   };
   child.stderr.on('data', bytes => {
     diagnostic = (diagnostic + bytes.toString()).slice(-12000);
@@ -121,51 +170,84 @@ async function withPackagedRenderer(executable, profile, callback, options={}) {
     if (observed) record('packaged-native-dialog', observed.slice(0,4096));
     else if (code && !closing) record('fixture-observer-error', watcherError);
   });
-  const exited = new Promise((resolve, reject) => {
-    child.once('error', reject);
+  const exited = new Promise(resolve => {
+    child.once('error', error => {
+      record('packaged-launch-error', error.message);
+      resolve({ code: null, signal: null });
+    });
     child.once('exit', (code, signal) => {
       if (!expectedClose || code !== 0) record('packaged-unexpected-exit', 'exit=' + code + ' signal=' + signal);
       resolve({ code, signal });
     });
   });
-  let connection;
+  let connection, failure;
   try {
     return await Promise.race([fatal.promise, run()]);
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
     closing = true;
-    watcher?.kill();
+    stopping.abort();
     connection?.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await exited;
-  }
-  async function run() {
-    const deadline = Date.now() + 45000;
-    while (!connection && Date.now() < deadline) {
-      assert.equal(child.exitCode, null, 'Packaged application closed before its window was ready. ' + diagnostic);
-      const match = diagnostic.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
-      const portFile = path.join(dir, 'DevToolsActivePort');
-      const port = match?.[1] ?? (fs.existsSync(portFile) ? fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0] : '');
-      if (/^\d+$/.test(port)) {
-        const targets = await fetch('http://127.0.0.1:' + port + '/json/list').then(response => response.json()).catch(() => []);
-        const page = targets.find(target => target.type === 'page' && target.url.includes('app.asar/src/ui/index.html'));
-        if (page) connection = await websocket(page.webSocketDebuggerUrl);
-      }
-      if (!connection) await delay(75);
+    if (watcher) {
+      watcher.kill();
+      watcher.stdout.destroy();
+      watcher.stderr.destroy();
+      watcher.unref();
     }
-    assert.ok(connection, 'No packaged Browser Chat renderer found. ' + diagnostic);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    child.stderr.destroy();
+    const closed = await Promise.race([exited, delay(5000, null, { ref: false })]);
+    if (!closed) {
+      child.unref();
+      throw Error('The packaged application did not exit after termination.', { cause: failure });
+    }
+  }
+
+  async function run() {
+    const startup = AbortSignal.any([stopping.signal, AbortSignal.timeout(45000)]);
+    let startupPhase = 'waiting for the local debugger';
+    const closeOnStartupAbort = () => connection?.close();
+    startup.addEventListener('abort', closeOnStartupAbort, { once: true });
     const evaluate = async expression => {
-      const reply = await connection.call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture:true, timeout: 25000 });
+      stopping.signal.throwIfAborted();
+      const reply = await connection.call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true, timeout: 25000 });
       if (reply.exceptionDetails) throw Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
       return reply.result.value;
     };
-    while (!(await evaluate('!!window.browserChat && !!document.querySelector(".app")'))) {
-      assert.ok(Date.now() < deadline, 'Packaged Browser Chat did not render.');
-      await delay(50);
+    try {
+      while (!connection) {
+        startup.throwIfAborted();
+        const match = diagnostic.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+        const portFile = path.join(dir, 'DevToolsActivePort');
+        const port = match?.[1] ?? (fs.existsSync(portFile) ? fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0] : '');
+        if (/^\d+$/.test(port)) {
+          startupPhase = 'waiting for the Browser Chat debugger target';
+          const signal = AbortSignal.any([startup, AbortSignal.timeout(1000)]);
+          const targets = await fetch('http://127.0.0.1:' + port + '/json/list', { signal }).then(response => response.json()).catch(() => []);
+          startup.throwIfAborted();
+          const page = targets.find(target => target.type === 'page' && target.url.includes('app.asar/src/ui/index.html'));
+          if (page) connection = await websocket(page.webSocketDebuggerUrl, startup);
+        }
+        if (!connection) await delay(75, undefined, { signal: startup });
+      }
+      startupPhase = 'waiting for the packaged Browser Chat interface';
+      while (!(await evaluate('!!window.browserChat && !!document.querySelector(".app")'))) {
+        await delay(50, undefined, { signal: startup });
+      }
+    } catch (error) {
+      if (startup.aborted && !stopping.signal.aborted) throw Error('Timed out ' + startupPhase + '. ' + diagnostic, { cause: error });
+      throw error;
+    } finally {
+      startup.removeEventListener('abort', closeOnStartupAbort);
     }
-    const value = await callback(evaluate,connection);
+    stopping.signal.throwIfAborted();
+    const value = await callback(evaluate, connection);
+    stopping.signal.throwIfAborted();
     expectedClose = true;
     await evaluate('setTimeout(() => window.close(), 20); true');
-    const close = await Promise.race([exited, delay(10000, null, { ref: false })]);
+    const close = await Promise.race([exited, delay(10000, null, { ref: false, signal: stopping.signal })]);
     assert.equal(close?.code, 0, 'Packaged application did not close cleanly.');
     return value;
   }

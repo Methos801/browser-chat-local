@@ -87,18 +87,20 @@ $owned = Get-Process -Id $TargetProcess -ErrorAction SilentlyContinue
 while ($owned -and !$owned.HasExited) {
     $dialog = [OwnedFixtureDialog]::Find($TargetProcess)
     $folderHandle=if($FixtureFolder) { [OwnedFixtureDialog]::FindFolder($TargetProcess) } else { [IntPtr]::Zero }
-    if ($folderHandle -ne [IntPtr]::Zero -and (!$dialog -or ($dialog -split '[\r\n]')[0] -eq 'Choose a Work source folder')) {
-            if ($handledFolder) {
-                if (([datetime]::UtcNow-$handledFolder).TotalSeconds -gt 8) {throw 'The fixture folder chooser stayed open after selection.'}
-                Start-Sleep -Milliseconds 100
-                continue
-            }
-            if ([OwnedFixtureDialog]::PickFolder($folderHandle,$expected.FullName)) {
-                $handledFolder=[datetime]::UtcNow
-                [IO.File]::WriteAllText((Join-Path $expected.Parent.FullName 'folder-chooser-selected'),$expected.FullName)
-            }
-            Start-Sleep -Milliseconds 100
-            continue
+    $expectedFolderDialog = $FixtureFolder -and ($dialog -split '[\r\n]')[0] -eq 'Choose a Work source folder'
+    if ($expectedFolderDialog -or ($folderHandle -ne [IntPtr]::Zero -and !$dialog)) {
+        $now = [datetime]::UtcNow
+        if (!$folderSeenAt) { $folderSeenAt = $now }
+        if ($handledFolder) {
+            if (($now-$handledFolder).TotalSeconds -gt 8) { throw 'The fixture folder chooser stayed open after selection.' }
+        } elseif (($now-$folderSeenAt).TotalSeconds -gt 8) {
+            throw 'The fixture folder chooser did not become ready for selection.'
+        } elseif ($folderHandle -ne [IntPtr]::Zero -and [OwnedFixtureDialog]::PickFolder($folderHandle,$expected.FullName)) {
+            $handledFolder = $now
+            [IO.File]::WriteAllText((Join-Path $expected.Parent.FullName 'folder-chooser-selected'),$expected.FullName)
+        }
+        Start-Sleep -Milliseconds 100
+        continue
     }
     if ($null -ne $dialog) {
         [Console]::Out.Write((ConvertTo-Json -InputObject @{dialog=$dialog} -Compress))

@@ -40,6 +40,15 @@ async function runDesktop(mode, directory, origin) {
 async function drive() {
   const root = fs.realpathSync(os.tmpdir());
   const directory = fs.mkdtempSync(path.join(root,'browser-chat-work-intake-'));
+  try {
+    await driveProfile(directory);
+  } finally {
+    assert.equal(path.dirname(fs.realpathSync(directory)),root);
+    fs.rmSync(directory,{recursive:true,force:true,maxRetries:5,retryDelay:100});
+  }
+}
+
+async function driveProfile(directory) {
   const profile = path.join(directory,'profile');
   const legacy = require('./fixtures/legacy-profile.cjs').createLegacyProfile();
   try {fs.cpSync(legacy.directory,profile,{recursive:true});} finally {legacy.cleanup();}
@@ -137,8 +146,6 @@ async function drive() {
   } finally {
     server.closeAllConnections();
     await new Promise(resolve=>server.close(resolve));
-    assert.equal(path.dirname(fs.realpathSync(directory)),root);
-    fs.rmSync(directory,{recursive:true});
   }
 }
 

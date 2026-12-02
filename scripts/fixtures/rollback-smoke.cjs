@@ -140,6 +140,26 @@ test('exclusive destination bounds, external references, and partial failure pre
   assert.equal(fs.existsSync(path.join(p.directory,'export')),false);
 });
 
+test('a manifest publication failure leaves the incomplete marker throughout the final rename',async t=>{
+  const p=await active(t),out=profile(t),destination=path.join(out.directory,'publication');
+  const pending=path.join(destination,'manifest.pending.json'),complete=path.join(destination,'manifest.json');
+  const marker=path.join(destination,'INCOMPLETE.txt'),rename=fs.renameSync;
+  let markerAtPublication;
+  const fault=t.mock.method(fs,'renameSync',(from,to)=>{
+    if(from===pending && to===complete){
+      markerAtPublication=fs.existsSync(marker);
+      throw Error('Injected manifest publication failure');
+    }
+    return rename(from,to);
+  });
+  try {await assert.rejects(p.exportTo(destination),/Injected manifest publication failure/);}
+  finally {fault.mock.restore();}
+  assert.equal(markerAtPublication,true);
+  assert.ok(fs.existsSync(marker));
+  assert.ok(fs.existsSync(pending));
+  assert.equal(fs.existsSync(complete),false);
+});
+
 test('a pre-binding v2 requires the unchanged staged bytes and companion hashes; new profiles report no snapshot',async t=>{
   const p=await active(t), dest=profile(t), snap=snapshot(p);
   await p.db.close();

@@ -56,6 +56,19 @@ test('a queued cancel is durable, duplicate terminal finish is harmless, and del
   assert.deepEqual(f.physical(),[]);
 });
 
+test('Stop keeps its reason if it wins after the wall-clock deadline',async t=>{
+  const f=await fixture(t),parent=new AbortController(),deadlineMs=Date.now()+60000;
+  const lease=await f.start('stop-wins',{signal:parent.signal,deadlineMs});
+  const clock=t.mock.method(Date,'now',()=>deadlineMs+1);
+  try{
+    parent.abort(Error('Run stopped.'));
+    await f.ledger.cancel(f.session,f.branch,lease.runId);
+    const row=f.physical()[0];
+    assert.equal(row.state,'cancelled');
+    assert.equal(row.reason,'Run stopped.');
+  }finally{clock.mock.restore();}
+});
+
 test('concurrent reservations share one budget; duplicate keys and unacknowledged effects cannot repeat',async t=>{
   const f=await fixture(t);
   const lease=await f.start('parallel',{maxEffects:2,maxConcurrent:1});

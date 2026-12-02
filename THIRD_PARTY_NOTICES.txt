@@ -803,7 +803,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ========================================================================
-npm@11.21.1
+npm@11.21.3
 Declared license: Artistic-2.0
 
 --- LICENSE ---
@@ -1597,7 +1597,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 ========================================================================
-cross-spawn@7.0.6
+cross-spawn@7.1.2
 Declared license: MIT
 
 --- LICENSE ---
@@ -2577,7 +2577,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
 ========================================================================
-@npmcli/arborist@9.9.3
+@npmcli/arborist@9.9.4
 Declared license: ISC
 
 --- LICENSE.md ---
@@ -2605,7 +2605,7 @@ USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
 ========================================================================
-@npmcli/config@10.14.0
+@npmcli/config@10.14.1
 Declared license: ISC
 
 --- LICENSE ---
@@ -2733,7 +2733,7 @@ USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
 ========================================================================
-@npmcli/promise-spawn@9.0.1
+@npmcli/promise-spawn@9.0.2
 Declared license: ISC
 
 --- LICENSE ---
@@ -3467,7 +3467,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
 ========================================================================
-libnpmdiff@8.1.14
+libnpmdiff@8.1.15
 Declared license: ISC
 
 --- LICENSE ---
@@ -3490,7 +3490,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
 ========================================================================
-libnpmexec@10.3.4
+libnpmexec@10.3.6
 Declared license: ISC
 
 --- LICENSE ---
@@ -3513,7 +3513,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
 ========================================================================
-libnpmfund@7.0.28
+libnpmfund@7.0.29
 Declared license: ISC
 
 --- LICENSE ---
@@ -3557,7 +3557,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
 ========================================================================
-libnpmpack@9.1.15
+libnpmpack@9.1.16
 Declared license: ISC
 
 --- LICENSE ---
@@ -4134,7 +4134,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 
 ========================================================================
-pacote@21.5.1
+pacote@21.5.2
 Declared license: ISC
 
 --- LICENSE ---
@@ -4461,7 +4461,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
 ========================================================================
-semver@7.8.5
+semver@7.8.6
 Declared license: ISC
 
 --- LICENSE ---
@@ -5559,7 +5559,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 ========================================================================
-body-parser@2.3.0
+body-parser@2.4.0
 Declared license: MIT
 
 --- LICENSE ---
@@ -7526,7 +7526,7 @@ USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
 ========================================================================
-bin-links@6.0.2
+bin-links@6.0.3
 Declared license: ISC
 
 --- LICENSE ---
@@ -8967,7 +8967,7 @@ SOFTWARE.
 
 
 ========================================================================
-undici@6.29.0
+undici@6.29.1
 Declared license: MIT
 
 --- LICENSE ---
@@ -15350,7 +15350,7 @@ SOFTWARE.
 
 
 ========================================================================
-ip-address@10.7.2
+ip-address@10.7.5
 Declared license: MIT
 
 --- LICENSE ---

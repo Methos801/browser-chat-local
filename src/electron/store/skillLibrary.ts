@@ -4,8 +4,8 @@ import type { ChatRequest } from '../ipc';
 import type { Skill,SkillDraft } from '../features';
 import { ToolsRegistry, type Tool } from '../agent/registry';
 import { noToolAuthority, requestedToolNames, type InvocationAuthority } from '../agent/invocation';
-import { readFileSync,readdirSync,statSync,realpathSync } from 'node:fs';
-import { join,resolve,relative,isAbsolute } from 'node:path';
+import { closeSync,constants,fstatSync,openSync,readSync,readdirSync,statSync,realpathSync } from 'node:fs';
+import { join,relative,isAbsolute,sep } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 
 const BUILTINS: [string,string,string,string,string[]][] = [
@@ -32,22 +32,59 @@ export function parseSkill(text:string,source='Imported SKILL.md'):SkillDraft {
 }
 export function readSkillFolder(root:string):SkillDraft {
   const base=realpathSync(root);
-  const draft=parseSkill(readFileSync(join(base,'SKILL.md'),'utf8'),base);
+  function within(candidate:string):string {
+    const real=realpathSync(candidate),rel=relative(base,real);
+    if(rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel)) throw Error('A linked skill resource points outside the selected folder.');
+    return real;
+  }
+  function readText(candidate:string,limit:number,tooLarge:string):{text:string;size:number} {
+    const real=within(candidate),expected=statSync(real);
+    if(!expected.isFile()) throw Error('Choose a regular skill file.');
+    if(expected.size>limit) throw Error(tooLarge);
+    const fd=openSync(real,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
+    try {
+      const opened=fstatSync(fd,{bigint:true}),current=statSync(within(candidate),{bigint:true});
+      if(!opened.isFile()||opened.dev!==current.dev||opened.ino!==current.ino||opened.size!==BigInt(expected.size)){
+        throw Error('The skill file changed during import. Select it again.');
+      }
+      const buffer=Buffer.alloc(expected.size+1);
+      let size=0;
+      while(size<buffer.length){
+        const length=readSync(fd,buffer,size,buffer.length-size,null);
+        if(!length) break;
+        size+=length;
+      }
+      if(size>limit) throw Error(tooLarge);
+      const finished=fstatSync(fd,{bigint:true});
+      if(size!==expected.size||finished.size!==opened.size||finished.mtimeNs!==opened.mtimeNs||finished.ctimeNs!==opened.ctimeNs){
+        throw Error('The skill file changed during import. Select it again.');
+      }
+      return {text:buffer.toString('utf8',0,size),size};
+    } finally { closeSync(fd); }
+  }
+  // UTF-8 uses at most three bytes per UTF-16 code unit. Keep the parser's character limit.
+  const entry=readText(join(base,'SKILL.md'),180003,'This skill is too large. Use an entry file smaller than 60 KB and put extra material in references.');
+  const draft=parseSkill(entry.text,base);
   const resources:Record<string,string>={};let bytes=0,count=0;const visited=new Set<string>();
+  const tooLarge='Skill resources exceed the 1 MB / 80 file import limit.';
   function visit(dir:string) {
-    const realDir=realpathSync(dir);if(visited.has(realDir))return;visited.add(realDir);
-    for(const name of readdirSync(dir)) {
+    const realDir=within(dir);if(visited.has(realDir))return;visited.add(realDir);
+    for(const name of readdirSync(realDir)) {
       if(name.startsWith('.') || ['node_modules','.git'].includes(name)) continue;
-      const path=join(dir,name),real=realpathSync(path),rel=relative(base,real);
-      if(rel.startsWith('..') || isAbsolute(rel)) throw Error('A linked skill resource points outside the selected folder.');
+      const path=join(dir,name),real=within(path);
       if(statSync(real).isDirectory()) { visit(real);continue; }
       if(name==='SKILL.md' || !/\.(md|txt|json|yaml|yml|csv|py|js|ts|sh)$/i.test(name)) continue;
-      if(++count>80 || statSync(real).size>100000 || (bytes+=statSync(real).size)>1000000) throw Error('Skill resources exceed the 1 MB / 80 file import limit.');
-      resources[relative(base,path).replace(/\\/g,'/')]=readFileSync(real,'utf8');
+      if(++count>80) throw Error(tooLarge);
+      const resource=readText(path,Math.min(100000,1000000-bytes),tooLarge);
+      bytes+=resource.size;
+      resources[relative(base,path).replace(/\\/g,'/')]=resource.text;
     }
   }
   // Only bundled reference/script/asset directories; never traverse a repository root indiscriminately.
-  for(const name of ['references','scripts','assets']) {try {if(statSync(join(base,name)).isDirectory())visit(join(base,name));}catch(e:any){if(e.code!=='ENOENT')throw e;}}
+  for(const name of ['references','scripts','assets']) {
+    const dir=join(base,name);
+    if(statSync(dir,{throwIfNoEntry:false})?.isDirectory())visit(dir);
+  }
   draft.resources=resources;return draft;
 }
 export class SkillLibrary {

@@ -10,6 +10,7 @@ This preview updates the public source checkout. It retains the current applicat
 - **Document review and model settings.** Full extracted text is sent when it fits the working context. Smaller contexts receive labeled excerpts. Manual context, output, and wait settings carry through to the request subject to the server’s limits. Interrupted visible answers remain available with their status.
 - **Local Work.** Prepare a text or Markdown file or folder without a model connection. Select a model to ask questions, save citations and Markdown versions, and continue from a saved checkpoint.
 - **Roles and context.** Optional model roles support primary, review, comparison, and compaction workflows. The tested compaction preserves complete tool exchanges and recognized decisions, including decisions recorded in assistant replies, through three cycles. The complete transcript remains available.
+- **Recovery and dependencies.** Connector edits recover the credentials that match the saved endpoint after an interruption. Failed recap saves preserve the previous recap. Rollback exports keep their incomplete marker through manifest verification. Electron and the bundled npm runner include updates for the audited HTTP and subprocess dependencies.
 
 ## Upgrade and recovery
 

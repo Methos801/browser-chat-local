@@ -169,6 +169,26 @@ test('uncertain submission blocks retry until explicit reconciliation; only prov
   assert.equal(last.recent.length,2);assert.ok(!JSON.stringify(last.recent).includes(firstIntent.question));
 });
 
+test('a corrupt annotation cycle cannot establish a verified milestone for a continuation',async t=>{
+  const p=await fixture(t),base=p.current.packet;
+  const note=(await p.cp.annotate({taskId:p.task.id,checkpointId:base.id,clientIntentId:'cycle-note',decision:'Keep the source citation.'})).packet;
+  const {run}=await p.cp.begin(p.continueInput(note,'abandoned'),()=>second);
+  await p.answers.abandon(run,'cancelled');
+  assert.equal((await p.cp.current(p.task.id)).ready,true);
+  const counterfeit=JSON.stringify({...note,parentId:note.id});
+  p.db.run('DROP TRIGGER work_checkpoint_content_immutable');
+  p.db.run('UPDATE work_checkpoints SET parent_id=?,packet_json=?,packet_sha256=? WHERE id=?',[note.id,counterfeit,hash(counterfeit),note.id]);
+  const all=p.db.all.bind(p.db);
+  t.mock.method(p.db,'all',(sql,...args)=>{
+    // Fail promptly rather than running a recursive query that would never end.
+    if(sql.includes('WITH RECURSIVE lineage')) assert.doesNotMatch(sql,/\bUNION ALL\b/);
+    return all(sql,...args);
+  });
+  const after=await p.cp.current(p.task.id);
+  assert.equal(after.ready,false);
+  assert.match(after.reason,/branch changed/);
+});
+
 test('historical P1.3 reconstruction uses exact accepted messages, rejects a contradictory answer and never invents a decision',async t=>{
   const p=await fixture(t);
   function dropCheckpointTables() {

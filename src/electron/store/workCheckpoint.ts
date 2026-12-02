@@ -143,10 +143,12 @@ function acceptedTail(db:AppDb,packet:WorkCheckpointPacket,currentHead:number,ow
   const count=before-packet.prefix.branchRevision;
   if (!count) return true;
   // An explicit annotation can preserve an already verified tail of its parent.
-  const ancestry=new Set(db.all<{id:string}>(`WITH RECURSIVE lineage(id,parent_id,kind) AS (
+  const lineage=db.all<{id:string;kind:string}>(`WITH RECURSIVE lineage(id,parent_id,kind) AS (
     SELECT id,parent_id,kind FROM work_checkpoints WHERE id=? AND task_id=?
-    UNION ALL SELECT p.id,p.parent_id,p.kind FROM lineage c JOIN work_checkpoints p ON p.id=c.parent_id
-    WHERE c.kind='annotation' AND p.task_id=? AND p.version_id=?) SELECT id FROM lineage`,[packet.id,packet.taskId,packet.taskId,packet.output.versionId]).map(row=>row.id));
+    UNION SELECT p.id,p.parent_id,p.kind FROM lineage c JOIN work_checkpoints p ON p.id=c.parent_id
+    WHERE c.kind='annotation' AND p.task_id=? AND p.version_id=?) SELECT id,kind FROM lineage`,[packet.id,packet.taskId,packet.taskId,packet.output.versionId]);
+  if (!lineage.some(row=>row.kind==="milestone")) return false;
+  const ancestry=new Set(lineage.map(row=>row.id));
   const rows=db.all<{position:number;json:string;checkpoint:string;expected:number;accepted:number;owned:number;question:string}>(`SELECT m.position,m.json,c.checkpoint_id AS checkpoint,
     r.expected_revision AS expected,r.accepted_revision AS accepted,r.owned_revision AS owned,q.question FROM branch_transcript m
     JOIN branch_runs r ON r.user_message_id=m.message_id AND r.session_id=m.session_id AND r.branch_id=m.branch_id AND r.task_id=?

@@ -312,7 +312,10 @@ export class RunLedger {
       }
       row.state = state;
       row.endedAt = time();
-      if (state === "cancelled") row.reason = owner?.signal.reason?.name==="TimeoutError"||row.deadlineMs!==null&&Date.now() >= row.deadlineMs ? "Run deadline expired." : "Run stopped.";
+      if (state === "cancelled") {
+        const timedOut = owner ? owner.signal.reason?.name==="TimeoutError" : row.deadlineMs!==null&&Date.now() >= row.deadlineMs;
+        row.reason = timedOut ? "Run deadline expired." : "Run stopped.";
+      }
       else if (state === "interrupted") row.reason = "Application restarted before completion.";
       else if (state === "completed") row.reason = "Run completed.";
       else if (!row.reason.includes("budget")) row.reason = "Run failed.";

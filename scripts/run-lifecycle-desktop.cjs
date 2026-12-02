@@ -89,6 +89,7 @@ async function desktop(){
   };
   const opened=new Promise(resolve=>app.once('browser-window-created',(_event,window)=>resolve(window)));
   require('../dist/main');
+  if(process.platform==='darwin') app.on('window-all-closed',()=>app.quit());
   const win=await opened;
   const js=code=>win.webContents.executeJavaScript(code,true);
   const wait=async(check,reason)=>{

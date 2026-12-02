@@ -56,16 +56,18 @@ export function WorkPreparationRules({task,onExpiry,connections}:{task:WorkTaskV
   expired.current=onExpiry;
   useEffect(()=>{
     let serial=0,timer:ReturnType<typeof setTimeout>|undefined;
+    let previous:PreparationPolicyView|undefined;
     const refresh=()=>{
+      clearTimeout(timer);
       const n=++serial;
       void Promise.all([api.getWorkPreparationPolicy(task.id),api.getWorkPreparationProposalActivity(task.id)]).then(([p,a])=>{
         if(serial!==n)return;
-        setPolicy(p);setActivity(a);clearTimeout(timer);
         const until=p.expiresAt?Date.parse(p.expiresAt)-Date.now():0;
-        if(until>0)timer=setTimeout(()=>{
-          refresh();
-          if(p.expiresAt&&Date.now()>=Date.parse(p.expiresAt))expired.current();
-        },Math.min(until+1,2147483647));
+        const newlyExpired=previous?.granted&&!p.granted&&p.expiresAt&&until<=0;
+        previous=p;
+        setPolicy(p);setActivity(a);
+        if(p.granted&&p.expiresAt)timer=setTimeout(refresh,Math.min(Math.max(until+1,1),2147483647));
+        if(newlyExpired)expired.current();
       }).catch(problem=>{if(serial===n)setError(problem.message);});
     };
     refresh();const off=api.onWorkPreparationChanged(id=>{if(!id||id===task.id)refresh();});

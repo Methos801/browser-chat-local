@@ -41,7 +41,7 @@
     "jszip": "^3.10.2",
     "lucide-react": "^1.59.0",
     "mammoth": "^1.13.0",
-    "npm": "^11.21.1",
+    "npm": "^11.21.3",
     "pdfjs-dist": "^6.4.299",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
@@ -55,7 +55,7 @@
     "@types/node": "^26.6.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "electron": "^44.9.0",
+    "electron": "^44.11.6",
     "electron-builder": "^26.15.3",
     "esbuild": "^0.28.2",
     "typescript": "^5.5.0"

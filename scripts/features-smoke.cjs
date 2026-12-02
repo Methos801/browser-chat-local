@@ -1,5 +1,5 @@
 const assert=require('node:assert/strict');
-const {mkdtempSync,rmSync,readFileSync,mkdirSync,writeFileSync,symlinkSync}=require('node:fs');
+const {mkdtempSync,rmSync,rmdirSync,readFileSync,mkdirSync,writeFileSync,symlinkSync}=require('node:fs');
 const {join}=require('node:path');const {tmpdir}=require('node:os');const {execFile}=require('node:child_process');const {promisify}=require('node:util');const http=require('node:http');
 const {AppDb}=require('../dist/store/db');const {SecretStore}=require('../dist/store/secrets');const {SkillLibrary,parseSkill,readSkillFolder}=require('../dist/store/skillLibrary');const {ContextStore}=require('../dist/store/context');const {SettingsStore}=require('../dist/store/settings');const {ConversationStore}=require('../dist/store/conversations');const {ConnectionManager}=require('../dist/store/connection');const {ToolsRegistry}=require('../dist/agent/registry');const {McpManager}=require('../dist/agent/mcp');const {McpOAuth}=require('../dist/services/mcpOAuth');const {ScratchPad}=require('../dist/services/scratchPad');const {buildInternalTools}=require('../dist/agent/internalTools');const {assembleDocument}=require('../dist/services/documentAssemble');const {parseDocument}=require('../dist/services/documentParse');const {localRunner}=require('../dist/services/localRunner');const {OpenAIChatAdapter}=require('../dist/protocol/openaiChat');const {AnthropicAdapter}=require('../dist/protocol/anthropic');const {runToolLoop}=require('../dist/agent/loop');
 let passed=0;const check=(name,fn)=>{fn();passed++;console.log('  ✓ '+name);};
@@ -32,6 +32,19 @@ const fixtureSkill='---\nname: source-check\ndescription: |\n  Check sources and
     symlinkSync(outside, join(folder, 'references', 'escape.txt'));
   }
   check('folder import refuses references outside the chosen package',()=>assert.throws(()=>readSkillFolder(folder),/outside/));
+  const bounded=join(dir,'bounded-skill');
+  mkdirSync(join(bounded,'references'),{recursive:true});
+  writeFileSync(join(bounded,'SKILL.md'),fixtureSkill+'x'.repeat(180004));
+  check('folder import refuses an oversized entry file',()=>assert.throws(()=>readSkillFolder(bounded),/skill is too large/));
+  writeFileSync(join(bounded,'SKILL.md'),fixtureSkill);
+  writeFileSync(join(bounded,'references','large.txt'),'x'.repeat(100001));
+  check('folder import refuses an oversized reference file',()=>assert.throws(()=>readSkillFolder(bounded),/1 MB \/ 80 file/));
+  rmSync(join(bounded,'references','large.txt'));
+  const missing=join(bounded,'vanishing');
+  mkdirSync(missing);
+  symlinkSync(missing,join(bounded,'references','missing'),process.platform==='win32'?'junction':'dir');
+  rmdirSync(missing);
+  check('folder import cannot silently omit a missing linked reference',()=>assert.throws(()=>readSkillFolder(bounded),{code:'ENOENT'}));
   const registry=new ToolsRegistry();registry.register({name:'document_parse',description:'read document',parameters:{},handler:async()=>''});registry.register({name:'mcp__sample__read',description:'read sample',parameters:{},handler:async()=>''});
   const applied=library.apply({connectionId:'x',modelId:'x',skillIds:['document-review'],messages:[{role:'user',content:'Review this document'}]},registry,fixtureAuthority);
   check('selected skill instructions and actual available tool schemas reach the request',()=>{assert.match(applied.request.messages[0].content,/Review a document/);assert(applied.request.tools.some(t=>t.name==='document_parse'));});

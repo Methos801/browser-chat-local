@@ -15,5 +15,7 @@ export class SecretStore {
     this.session.set(key,value);
     if(this.codec) this.db.run('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)',[`secret:${key}`,this.codec.encrypt(value).toString('base64')]);
   }
+  /** Persist vault mutations before a caller publishes its dependent configuration. */
+  flushSync():void { this.db.flushSync(); }
   delete(key:string):void { this.session.delete(key);this.db.run('DELETE FROM meta WHERE key = ?',[`secret:${key}`]); }
 }

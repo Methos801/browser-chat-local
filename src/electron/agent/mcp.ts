@@ -1,8 +1,9 @@
+import { createHash,randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { runEffect, EffectNotStarted } from './runControl';
 import type { InvocationContext } from './invocation';
-import { readFileSync,writeFileSync,renameSync,mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { readFileSync,writeFileSync,renameSync,mkdirSync,unlinkSync,openSync,closeSync,fsyncSync } from 'node:fs';
+import { dirname,resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -19,6 +20,9 @@ export interface McpServerConfig {
  env?:Record<string,string>;headers?:Record<string,string>;enabled?:boolean;timeout?:number;oauth?:boolean;provider?:string;
 }
 export interface McpConfig {servers:Record<string,McpServerConfig>;max_tool_calls?:number;default_timeout?:number;}
+type VaultJournal={version:1;before:string|null;after:string;previous:[string,string|null][]};
+const digest=(bytes:Buffer|string)=>createHash('sha256').update(bytes).digest('hex');
+const digestPattern=/^[0-9a-f]{64}$/;
 export class McpManager {
  private activeCall = new AsyncLocalStorage<{context:InvocationContext; live:()=>boolean; transmitted:boolean}>();
  private config:McpConfig|null=null;
@@ -30,11 +34,17 @@ export class McpManager {
  constructor(private readonly configPath:string,private options:{secrets?:SecretStore;onAccountChange?:(name:string)=>void;openExternal?:(url:string)=>Promise<void>;runner?:(command:string,args:string[],env:Record<string,string>)=>{command:string;args:string[];env:Record<string,string>;cwd?:string}}={}){}
  getConfig():McpConfig|null{return this.config;}
  loadConfig():McpConfig|null {
-  try {const parsed=JSON.parse(readFileSync(this.configPath,'utf8'));this.config=parsed&&typeof parsed.servers==='object'&&!Array.isArray(parsed.servers)&&parsed.servers?parsed:null;}
-  catch{this.config=null;}
+  let raw:Buffer|null|undefined;
+  try{raw=this.configBytes();}catch{/* Existing unreadable configuration stays unavailable. */}
+  try{this.recoverConfig(raw);}catch(error){this.config=null;throw error;}
+  let next:McpConfig|null;
+  try {const parsed=raw&&JSON.parse(raw.toString('utf8'));next=parsed&&typeof parsed.servers==='object'&&!Array.isArray(parsed.servers)&&parsed.servers?parsed:null;}
+  catch{next=null;}
   // Import credentials from older config files into the existing vault before showing a row.
   let migrated=false;
-  if(this.options.secrets)for(const [name,server] of Object.entries(this.config?.servers??{})){
+  const changes=new Map<string,string|undefined>();
+  const changedAccounts:string[]=[];
+  if(this.options.secrets)for(const [name,server] of Object.entries(next?.servers??{})){
    if(!server||typeof server!=='object')continue;
    const secret=this.secret(name);
    const previous = structuredClone(secret);
@@ -42,11 +52,14 @@ export class McpManager {
    if(server.env&&Object.keys(server.env).length){secret.env={...server.env,...secret.env};delete server.env;migrated=true;}
    if(server.headers&&Object.keys(server.headers).length){secret.headers={...server.headers,...secret.headers};delete server.headers;migrated=true;}
    if(!isDeepStrictEqual(previous, secret)){
-    this.options.onAccountChange?.(name);
-    this.options.secrets.set(`mcp:${name}`,JSON.stringify(secret));
+    changedAccounts.push(name);
+    changes.set(`mcp:${name}`,JSON.stringify(secret));
    }
   }
-  if(migrated)this.write();return this.config;
+  if(migrated)this.commitConfig(next!,changes);
+  else this.config=next;
+  for(const name of changedAccounts)this.options.onAccountChange?.(name);
+  return this.config;
  }
  list():McpServerView[]{
   const cfg=this.config??this.loadConfig();
@@ -61,7 +74,7 @@ export class McpManager {
    if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('Use an HTTP(S) endpoint without credentials in the URL.');
   }
   if(input.args&&(!Array.isArray(input.args)||input.args.some(a=>typeof a!=='string'||a.length>4000)))throw Error('Invalid server arguments.');
-  const cfg=this.config??this.loadConfig()??{servers:{}};
+  const cfg=this.loadConfig()??{servers:{}};
   const prior=cfg.servers[input.name];
   let secret=this.secret(input.name);
   const priorSecret = structuredClone(secret);
@@ -70,8 +83,9 @@ export class McpManager {
   const sameEndpoint=!!prior&&prior.transport===input.transport&&(input.transport==='stdio'?(prior.command===input.command&&JSON.stringify(prior.args??[])===JSON.stringify(input.args??[])):prior.url===input.url);
   const changedMode=!!prior&&!!prior.oauth!==!!input.oauth;
   const migratedTavily=input.provider==='tavily'&&identifyConnector({name:input.name,...prior})?.id==='tavily'&&prior?.transport==='stdio'&&input.transport==='http'&&new URL(input.url!).origin==='https://mcp.tavily.com'&&!input.oauth?secret.env?.TAVILY_API_KEY??prior?.env?.TAVILY_API_KEY:undefined;
+  const changes=new Map<string,string|undefined>();
   if(prior&&(!sameEndpoint||changedMode)){
-   secret={};for(const part of ['tokens','client','redirect'])this.options.secrets?.delete(`oauth:${input.name}:${part}`);
+   secret={};for(const part of ['tokens','client','redirect'])changes.set(`oauth:${input.name}:${part}`,undefined);
   }
   if(parsed && Object.keys(parsed.query).length)secret.query={...secret.query,...parsed.query};
   if(input.transport==='stdio'&&sameEndpoint&&prior?.env)secret.env={...prior.env,...secret.env};
@@ -80,21 +94,31 @@ export class McpManager {
   else if(migratedTavily&&!placeholderSecret(migratedTavily))secret.token=migratedTavily;
   if(input.oauth){delete secret.token;delete secret.query;}
   if((Object.keys(secret.env??{}).length||Object.keys(secret.query??{}).length||secret.token)&&!this.options.secrets)throw Error('Credential storage is not available.');
+  changes.set(`mcp:${input.name}`,JSON.stringify(secret));
+  const server:McpServerConfig={transport:input.transport,command:input.command,args:input.args??[],url:input.url,enabled:input.enabled!==false,timeout:Math.min(120,Math.max(5,input.timeout??30)),oauth:!!input.oauth,provider:input.provider};
+  this.commitConfig({...cfg,servers:{...cfg.servers,[input.name]:server}},changes);
+  this.views.delete(input.name);
   if(!isDeepStrictEqual(priorSecret, secret) || changedMode) this.options.onAccountChange?.(input.name);
-  this.options.secrets?.set(`mcp:${input.name}`,JSON.stringify(secret));
-  cfg.servers[input.name]={transport:input.transport,command:input.command,args:input.args??[],url:input.url,enabled:input.enabled!==false,timeout:Math.min(120,Math.max(5,input.timeout??30)),oauth:!!input.oauth,provider:input.provider};
-  this.config=cfg;this.write();this.views.delete(input.name);
  }
  remove(name:string):void {
-  const cfg=this.config??this.loadConfig();if(!cfg)return;
-  delete cfg.servers[name];this.views.delete(name);this.options.secrets?.delete(`mcp:${name}`);
-  for(const part of ['tokens','client','redirect'])this.options.secrets?.delete(`oauth:${name}:${part}`);
-  this.write();
+  const cfg=this.loadConfig();if(!cfg)return;
+  const servers={...cfg.servers};
+  delete servers[name];
+  const changes=new Map<string,string|undefined>([[`mcp:${name}`,undefined]]);
+  for(const part of ['tokens','client','redirect'])changes.set(`oauth:${name}:${part}`,undefined);
+  this.commitConfig({...cfg,servers},changes);
+  this.views.delete(name);
  }
- toggle(name:string,enabled:boolean):void{const server=this.config?.servers[name];if(!server)throw Error('Server not found');server.enabled=enabled;this.views.delete(name);this.write();}
+ toggle(name:string,enabled:boolean):void {
+  const cfg=this.loadConfig(),server=cfg?.servers[name];
+  if(!cfg||!server)throw Error('Server not found');
+  this.commitConfig({...cfg,servers:{...cfg.servers,[name]:{...server,enabled}}});
+  this.views.delete(name);
+ }
  async connectAll(onStatus?:(message:string)=>void,interactiveName?:string,onlyName?:string):Promise<Tool[]> {
   const cfg=this.loadConfig()??this.config;if(!cfg){onStatus?.('No tools configured');return [];}
   const all:Tool[]=[];const generation=this.generation;
+  const assertCurrent=()=>{if(generation!==this.generation)throw Error('Connection was closed.');};
   for(const [name,server] of Object.entries(cfg.servers)){
    if(generation!==this.generation)break;
    if(onlyName&&name!==onlyName)continue;
@@ -112,31 +136,116 @@ export class McpManager {
       this.options.onAccountChange?.(name);
       await this.options.openExternal(url);
     });this.authorizing.add(provider);await provider.listen();}
+    assertCurrent();
     let transport=this.transport(name,server,provider);
     try{await withTimeout(client.connect(transport),timeoutMs,`connect to ${name}`);}
     catch(error){
      if(!provider?.requested||!(transport instanceof StreamableHTTPClientTransport))throw error;
      view.status='sign-in';view.message='Complete sign-in in your browser';
-     const code=await provider.waitCode();await transport.finishAuth(code);
-     await client.close().catch(()=>{});this.pending.delete(client);client=new Client({name:'browser-chat',version:'0.2.0'});this.pending.add(client);transport=this.transport(name,server,provider);
+     const code=await provider.waitCode();assertCurrent();await transport.finishAuth(code);
+     await client.close().catch(()=>{});assertCurrent();this.pending.delete(client);client=new Client({name:'browser-chat',version:'0.2.0'});this.pending.add(client);transport=this.transport(name,server,provider);
      await withTimeout(client.connect(transport),timeoutMs,`connect to ${name}`);
     }
+    assertCurrent();
     const listed=await withTimeout(client.listTools(undefined,{timeout:timeoutMs}),timeoutMs,`list tools from ${name}`);
+    assertCurrent();
     const implementation=client.getServerVersion();
     if(implementation)view.implementation={name:implementation.name,version:implementation.version};
     this.live.set(name,client);view.status='connected';view.tools=listed.tools.map(t=>({name:t.name,description:t.description??t.name}));view.message=`Connected · ${listed.tools.length} tools`;
-    client.onclose=()=>{if(this.views.get(name)===view){view.status='unavailable';view.message='Disconnected. Choose Reconnect.';}};
+    client.onclose=()=>{
+     if(this.live.get(name)===client)this.live.delete(name);
+     if(this.views.get(name)===view){view.status='unavailable';view.message='Disconnected. Choose Reconnect.';}
+    };
     for(const tool of listed.tools)all.push(this.wrapTool(name,client,timeoutMs,tool));
     onStatus?.(`${name}: connected — ${listed.tools.length} tool(s)`);
    }catch(error:any){await client.close().catch(()=>{});view.status=(provider?.requested||/401|403|sign.in|unauthorized/i.test(String(error?.message)))?'sign-in':'unavailable';view.message=this.safeError(name,error);onStatus?.(`${name}: unavailable — ${view.message}`);}
    finally{this.pending.delete(client);provider?.close();if(provider)this.authorizing.delete(provider);}
   }
-  return all;
+  return generation===this.generation?all:[];
  }
  cancelSignIn():void{for(const provider of this.authorizing)provider.close();}
  async disconnect(name:string):Promise<void>{await this.live.get(name)?.close().catch(()=>{});this.live.delete(name);}
  async close():Promise<void>{this.generation++;this.cancelSignIn();await Promise.all([...new Set([...this.live.values(),...this.pending])].map(c=>c.close().catch(()=>{})));this.live.clear();this.pending.clear();}
- private write():void{mkdirSync(dirname(this.configPath),{recursive:true});const temp=this.configPath+'.tmp';writeFileSync(temp,JSON.stringify(this.config,null,2),{mode:0o600});renameSync(temp,this.configPath);}
+ private configBytes():Buffer|null {
+  try{return readFileSync(this.configPath);}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return null;throw error;}
+ }
+ private journalKey():string{return 'mcp-config-journal:'+digest(resolve(this.configPath));}
+ private setVaultValue(vault:SecretStore,key:string,value:string|null|undefined):void {
+  if(value==null)vault.delete(key);
+  else vault.set(key,value);
+ }
+ private clearJournal(vault:SecretStore,key:string,raw:string):void {
+  try{vault.delete(key);vault.flushSync();}
+  catch(error){vault.set(key,raw);throw error;}
+ }
+ private recoverConfig(bytes:Buffer|null|undefined):void {
+  const vault=this.options.secrets;if(!vault?.persistent)return;
+  const key=this.journalKey(),raw=vault.get(key);if(raw===undefined)return;
+  const error=()=>Error('Connector configuration requires recovery. Restore the matching connector settings file and reopen Browser Chat.');
+  let journal:VaultJournal;
+  try{journal=JSON.parse(raw);}catch{throw error();}
+  if(journal?.version!==1||!(journal.before===null||typeof journal.before==='string'&&digestPattern.test(journal.before))||
+      typeof journal.after!=='string'||!digestPattern.test(journal.after)||!Array.isArray(journal.previous)||
+      journal.previous.some(pair=>!Array.isArray(pair)||pair.length!==2||typeof pair[0]!=='string'||
+        !/^(?:mcp:.+|oauth:.+:(?:tokens|client|redirect))$/s.test(pair[0])||
+        !(pair[1]===null||typeof pair[1]==='string')))throw error();
+  if(bytes===undefined)throw error();
+  const current=bytes===null?null:digest(bytes);
+  if(current!==journal.after){
+   if(current!==journal.before)throw error();
+   for(const [entry,value] of journal.previous)this.setVaultValue(vault,entry,value);
+   vault.flushSync();
+  }
+  this.clearJournal(vault,key,raw);
+ }
+ private commitConfig(next:McpConfig,changes=new Map<string,string|undefined>()):void {
+  mkdirSync(dirname(this.configPath),{recursive:true});
+  const temp=this.configPath+'.'+randomUUID()+'.tmp';
+  const bytes=JSON.stringify(next,null,2);
+  const vault=this.options.secrets;
+  const prior=new Map<string,string|null>();
+  if(vault)for(const [key,value] of changes){
+   const previous=vault.get(key);
+   if(previous!==value)prior.set(key,previous??null);
+  }
+  const journalKey=this.journalKey();
+  let journal:string|undefined;
+  if(vault?.persistent&&prior.size){
+   const previous=this.configBytes();
+   journal=JSON.stringify({version:1,before:previous===null?null:digest(previous),after:digest(bytes),previous:[...prior]} satisfies VaultJournal);
+  }
+  let staged=false,mutatingVault=false;
+  try {
+   const fd=openSync(temp,'wx',0o600);
+   staged=true;
+   try{writeFileSync(fd,bytes);fsyncSync(fd);}finally{closeSync(fd);}
+   if(vault&&prior.size){
+    mutatingVault=true;
+    if(journal)vault.set(journalKey,journal);
+    for(const key of prior.keys())this.setVaultValue(vault,key,changes.get(key));
+    vault.flushSync?.();
+   }
+   renameSync(temp,this.configPath);
+  } catch(error) {
+   const failed=[error];
+   if(vault&&mutatingVault){
+    for(const [key,value] of prior)try{this.setVaultValue(vault,key,value);}catch(problem){failed.push(problem);}
+    try{
+     vault.flushSync?.();
+     if(journal&&failed.length===1)this.clearJournal(vault,journalKey,journal);
+    }catch(problem){failed.push(problem);}
+   }
+   if(staged)try{unlinkSync(temp);}catch(problem){failed.push(problem);}
+   if(failed.length>1){
+    this.config=null;
+    throw new AggregateError(failed,'Could not save or fully restore the connector configuration.');
+   }
+   throw error;
+  }
+  this.config=next;
+  if(vault&&journal)try{this.clearJournal(vault,journalKey,journal);}catch{/* The new hash resolves the retained journal on reopen. */}
+ }
  private secret(name:string):{env?:Record<string,string>;token?:string;query?:Record<string,string>;headers?:Record<string,string>}{try{return JSON.parse(this.options.secrets?.get(`mcp:${name}`)??'{}');}catch{return {};}}
  private view(name:string,server:McpServerConfig):McpServerView {
   const secret=this.secret(name),recipe=identifyConnector({name,...server});
@@ -146,7 +255,19 @@ export class McpManager {
   const needsSetup=missingLocalKey||missingRemoteKey||missingEnv||(!server.url&&server.transport!=='stdio')||(!server.command&&server.transport==='stdio');
   return {name,provider:recipe?.id,needsSetup,transport:server.transport,url:server.url,command:server.command,args:server.args??[],enabled:server.enabled!==false,timeout:server.timeout??30,status:needsSetup?'needs-setup':server.enabled===false?'disabled':'saved',message:needsSetup?'Finish setup to connect. Choose a sign-in method or add the missing details.':server.enabled===false?'Disabled':'Ready to connect',tools:[],secretNames:[...new Set([...Object.keys(server.env??{}),...Object.keys(secret.env??{})])],hasToken:!!Object.keys(secret.headers??{}).length||!!secret.token||!!Object.keys(secret.query??{}).length,oauth:!!server.oauth};
  }
- private safeError(name:string,error:any):string{let message=String(error?.message??error).slice(0,500);const secret=this.secret(name);for(const value of [...Object.values(secret.env??{}),...Object.values(secret.query??{}),...Object.values(secret.headers??{}),secret.token])if(value)message=message.split(value).join('[hidden]');return message;}
+ private safeError(name:string,error:any):string {
+  let message=String(error?.message??error);
+  const secret=this.secret(name);
+  const values=new Set<string>();
+  for(const value of [...Object.values(secret.env??{}),...Object.values(secret.query??{}),...Object.values(secret.headers??{}),secret.token]){
+   if(!value)continue;
+   values.add(value);
+   values.add(new URLSearchParams({v:value}).toString().slice(2));
+   try{values.add(encodeURIComponent(value));}catch{/* A malformed Unicode value is still redacted literally. */}
+  }
+  for(const value of [...values].sort((a,b)=>b.length-a.length))message=message.split(value).join('[hidden]');
+  return message.slice(0,500);
+ }
  private transport(name:string,server:McpServerConfig,provider?:McpOAuth){
   const secret=this.secret(name);const remoteUrl=server.url?new URL(server.url):undefined;for(const [key,value] of Object.entries(secret.query??{}))remoteUrl?.searchParams.set(key,value);const headers={...server.headers,...secret.headers,...(!server.oauth&&secret.token?{Authorization:`Bearer ${secret.token}`}:{})};
   if(remoteUrl){
@@ -179,7 +300,10 @@ export class McpManager {
  private wrapTool(name:string,client:Client,timeout:number,tool:{name:string;description?:string;inputSchema?:unknown}):Tool{
   const operation = `mcp__${name}__${tool.name}`;
   return {name:operation,accountsForDispatch:true,description:`[MCP:${name}] ${tool.description??tool.name}`,parameters:tool.inputSchema&&typeof tool.inputSchema==='object'?tool.inputSchema as Record<string,unknown>:{type:'object',properties:{}},handler:async (args,context)=>{
-   const live=()=>this.live.get(name)===client && this.config?.servers[name]?.enabled!==false && context.allows(operation,args);
+   const live=()=>{
+    const server=this.config?.servers[name];
+    return this.live.get(name)===client && !!server && server.enabled!==false && context.allows(operation,args);
+   };
    if(!live())throw new EffectNotStarted('The connector is no longer available.');
    const url=this.config?.servers[name]?.url;
    return runEffect(context.control,{kind:"connector",operation,destination:url?new URL(url).origin:"local connector",external:true,authorize:live},async()=>{

@@ -56,15 +56,19 @@ function wireNames(body) {
 }
 
 async function suite(t, protocol) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-chat-invocation-'));
-  const db = await new AppDb(path.join(directory, 'fixture.sqlite')).open();
+  const root = fs.realpathSync(os.tmpdir());
+  const directory = fs.mkdtempSync(path.join(root, 'browser-chat-invocation-'));
+  const db = new AppDb(path.join(directory, 'fixture.sqlite'));
   t.after(async () => {
-    await db.close();
-    for (const name of ['selected.txt', 'sibling.txt']) fs.unlinkSync(path.join(directory, 'scratch', name));
-    fs.rmdirSync(path.join(directory, 'scratch'));
-    fs.unlinkSync(path.join(directory, 'fixture.sqlite'));
-    fs.rmdirSync(directory);
+    try {
+      await db.close();
+    } finally {
+      assert.equal(fs.realpathSync(directory), directory);
+      assert.equal(path.dirname(directory), root);
+      fs.rmSync(directory, {recursive:true, force:true, maxRetries:5, retryDelay:100});
+    }
   });
+  await db.open();
 
   const baseUrl = protocol === 'anthropic' ? 'https://api.anthropic.com/v1' : 'https://openai.example.invalid/v1';
   const postUrl = baseUrl + (protocol === 'anthropic' ? '/messages' : '/chat/completions');

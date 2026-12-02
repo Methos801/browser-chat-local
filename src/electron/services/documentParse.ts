@@ -100,9 +100,9 @@ async function loadPdfJs() {
 async function extractPdf(bytes:ArrayBuffer):Promise<Extracted> {
   const pdfjs=await loadPdfJs();
   const loading=pdfjs.getDocument({data:bytes});
-  const doc=await loading.promise;
   const pages:string[]=[],missing:number[]=[];
   try {
+    const doc=await loading.promise;
     for(let i=1;i<=doc.numPages;i++){
       try {
         const page=await doc.getPage(i),content=await page.getTextContent();

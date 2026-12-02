@@ -14,13 +14,15 @@ export function RunActivityPanel({session,branch,onClose}:{session:string;branch
     let done=false;
     let timer:ReturnType<typeof setTimeout>;
     async function load(){
+      let delay=1500;
       try{
         const result=await api.runActivity(session,branch);
         if(done)return;
         setRuns(result);
         setError("");
-        if(result.some(item=>active(item.state)))timer=setTimeout(load,500);
+        if(result.some(item=>active(item.state)))delay=500;
       }catch(problem){if(!done)setError((problem as Error).message);}
+      finally{if(!done)timer=setTimeout(load,delay);}
     }
     void load();
     return()=>{done=true;clearTimeout(timer);};
