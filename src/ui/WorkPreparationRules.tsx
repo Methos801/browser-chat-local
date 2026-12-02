@@ -60,14 +60,21 @@ export function WorkPreparationRules({task,onExpiry,connections}:{task:WorkTaskV
     const refresh=()=>{
       clearTimeout(timer);
       const n=++serial;
-      void Promise.all([api.getWorkPreparationPolicy(task.id),api.getWorkPreparationProposalActivity(task.id)]).then(([p,a])=>{
+      void api.getWorkPreparationPolicy(task.id).then(p=>{
         if(serial!==n)return;
         const until=p.expiresAt?Date.parse(p.expiresAt)-Date.now():0;
         const newlyExpired=previous?.granted&&!p.granted&&p.expiresAt&&until<=0;
         previous=p;
-        setPolicy(p);setActivity(a);
+        setPolicy(p);
         if(p.granted&&p.expiresAt)timer=setTimeout(refresh,Math.min(Math.max(until+1,1),2147483647));
         if(newlyExpired)expired.current();
+      }).catch(problem=>{
+        if(serial!==n)return;
+        setError(problem.message);
+        if(previous?.granted&&previous.expiresAt)timer=setTimeout(refresh,1000);
+      });
+      void api.getWorkPreparationProposalActivity(task.id).then(a=>{
+        if(serial===n)setActivity(a);
       }).catch(problem=>{if(serial===n)setError(problem.message);});
     };
     refresh();const off=api.onWorkPreparationChanged(id=>{if(!id||id===task.id)refresh();});
