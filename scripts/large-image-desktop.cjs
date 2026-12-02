@@ -153,7 +153,9 @@ async function drive(baseline){
   const root=fs.realpathSync(os.tmpdir());
   const profile=fs.mkdtempSync(path.join(root,'browser-chat-image-fixture-'));
   try{
-    const child=spawn(require('electron'),['--disable-gpu',__filename,profile,baseline?'baseline':'verify'],{stdio:'inherit',windowsHide:true});
+    // Measure the renderer event loop independently of Chromium's occlusion and background timer policies.
+    const child=spawn(require('electron'),['--disable-gpu','--disable-backgrounding-occluded-windows',
+      '--disable-background-timer-throttling',__filename,profile,baseline?'baseline':'verify'],{stdio:'inherit',windowsHide:true});
     const timer=setTimeout(()=>child.kill(),90_000);
     try{assert.equal(await new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',resolve);}),0);}
     finally{clearTimeout(timer);}
