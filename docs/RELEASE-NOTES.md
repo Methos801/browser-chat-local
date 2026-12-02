@@ -14,10 +14,8 @@ This source preview was tested on Windows. Use a separate profile to try it alon
 
 Follow the [setup guide](../README.md) or the [walkthrough](WALKTHROUGH.md). If you plan to reuse a profile, quit Browser Chat and make a backup first. Keep the prior release and its matching profile together for rollback.
 
-## Known issues
-
-- Moving a profile can make its encrypted connector credentials unreadable. Legacy import or a partial connector edit can then overwrite stored credential fields. Keep the original backup and restore key access before editing those credentials.
-- The bundled npm runner still has `tar` advisories. Use trusted connector packages. The preview audit reported zero critical and two high entries.
+- If the original OS encryption key is unavailable after moving a profile, restore access before importing or editing connectors. Those actions can overwrite saved credentials while the key is unavailable.
+- Install MCP connectors from sources you trust. The bundled npm’s `tar` advisories concern crafted archives processed during package installation.
 
 ## Checks run
 

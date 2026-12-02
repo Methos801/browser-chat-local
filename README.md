@@ -2,7 +2,7 @@
 
 Browser Chat is a desktop workspace for local and network AI models. Use Chat for quick questions, files, and conversations you can reopen. Use Work to prepare a local source and save an answer with citations.
 
-**Interim source preview.** See the [preview notes](docs/RELEASE-NOTES.md) for the Windows test scope, profile guidance, and open issues.
+**Interim source preview.** See the [preview notes](docs/RELEASE-NOTES.md) for what’s new and how to try it.
 
 ## Start a chat
 
