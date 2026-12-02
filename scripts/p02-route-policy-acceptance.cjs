@@ -9,6 +9,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { McpManager } = require('../dist/agent/mcp');
 const { ToolsRegistry } = require('../dist/agent/registry');
+const { buildInternalTools } = require('../dist/agent/internalTools');
 const { AppDb } = require('../dist/store/db');
 const { ChatAccessStore } = require('../dist/store/chatAccess');
 const { ChatPolicy } = require('../dist/store/chatPolicy');
@@ -201,6 +202,26 @@ test('different local argument vectors retire the prior operation grant', async 
   assert.equal(choice().allowed, false);
   await assert.rejects(scoped.invoke(name, { text: 'fixture' }));
   assert.equal(starts, 1);
+});
+
+test('web search delegates to an approved connector that accepts only a query', async t => {
+  const { db } = await profile(t);
+  const id = new ConversationStore(db).create('fixture', 'fixture-model').id;
+  const name = 'mcp__search__tavily_search';
+  const registry = new ToolsRegistry();
+  let received;
+  registry.register({ name, description: 'Search fixture',
+    parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
+    handler: async args => { received = args; return 'fixture sources'; } });
+  for (const tool of buildInternalTools({ registry })) registry.register(tool);
+  const server = { name: 'search', provider: 'tavily', transport: 'http', enabled: true, status: 'connected',
+    url: 'https://search.example.invalid/mcp', tools: [{ name: 'tavily_search', description: 'Search fixture' }] };
+  const policy = catalogPolicy(db, () => [server], registry, () => 'fixture-account');
+  const select = operation => policy.view(id).operations.find(item => item.name === operation).key;
+  policy.update(id, [select('web_search'), select(name)], []);
+  const scoped = registry.scoped(policy.authority({ conversationId: id, messages: [] }));
+  assert.equal(await scoped.invoke('web_search', { query: 'fixture question', max_results: 3 }), 'fixture sources');
+  assert.deepEqual(received, { query: 'fixture question' });
 });
 
 test('a native search account change withdraws a queued grant for the same URL', async t => {

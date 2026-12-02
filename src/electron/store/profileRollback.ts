@@ -11,7 +11,7 @@ import { archivedPreparations } from "./workPreparation";
 import { archivePolicy } from "./preparationPolicy";
 import { archivedAnswers } from "./workAnswer";
 import { archivedCheckpoints } from "./workCheckpoint";
-import { validateBranches } from "./branchSchema";
+import { defaultBranchId, validateBranches } from "./branchSchema";
 import type { RunActivity } from "../runTypes";
 
 function match(actual: unknown, expected: unknown, message: string): void {
@@ -122,22 +122,24 @@ function portableHistory(db: Database, originalSessions: string[]): Session[] {
 function portableArtifacts(db: Database, current: ProfileInventory, legacy: ProfileInventory, sessions: Session[]) {
   const ids = new Set(sessions.map(s=>s.id));
   const originalFiles = new Map(legacy.files.map(file=>[file.name,file.sha256]));
-  const owners = new Map(rows<{name:string;owner:string}>(db,
-    "SELECT substr(key,length('chat-access:v1:file:')+1) AS name,value AS owner FROM meta WHERE key GLOB 'chat-access:v1:file:*'")
-    .map(file=>[file.name,file.owner]));
+  const owners = new Map(rows<{name:string;sessionId:string;branchId:string|null}>(db,
+    "SELECT substr(f.key,length('chat-access:v1:file:')+1) AS name,f.value AS sessionId,b.value AS branchId "+
+    "FROM meta f LEFT JOIN meta b ON b.key='chat-access:v2:file-branch:'||substr(f.key,length('chat-access:v1:file:')+1) "+
+    "WHERE f.key GLOB 'chat-access:v1:file:*'")
+    .map(({name,sessionId,branchId})=>[name,{sessionId,branchId:branchId??(ids.has(sessionId)?defaultBranchId(sessionId):undefined)}]));
   const unresolved: Unresolved[] = [];
   const artifacts = current.files.filter(file=>file.name.startsWith("scratch"+sep)).map(file=>{
     const name = file.name.slice("scratch".length+1).split(sep).join("/");
     const owner = owners.get(name);
     owners.delete(name);
-    const scope = owner === undefined ? "unassigned" : ids.has(owner) ? "session" : "retired";
+    const scope = owner === undefined ? "unassigned" : ids.has(owner.sessionId) ? "session" : "retired";
     const path = "current-v2/scratch/"+name;
-    if (scope !== "session") unresolved.push({kind:scope+"-file",name,path});
+    if (scope !== "session") unresolved.push({kind:scope+"-file",name,path,...owner});
     const before = originalFiles.get(file.name);
-    return {name,path,scope,sessionId:owner,size:file.size,sha256:file.sha256,
+    return {name,path,scope,...owner,size:file.size,sha256:file.sha256,
       changeSinceSnapshot:before === undefined ? "added" : before === file.sha256 ? "unchanged" : "modified"};
   });
-  for (const [name,sessionId] of owners) unresolved.push({kind:"missing-file",name,sessionId});
+  for (const [name,owner] of owners) unresolved.push({kind:"missing-file",name,...owner});
   if (current.externalConfig) unresolved.push({kind:"external-config-reference",profile:"current",path:current.externalConfig});
   if (legacy.externalConfig) unresolved.push({kind:"external-config-reference",profile:"legacy",path:legacy.externalConfig});
   for (const row of rows<{value:string}>(db,"SELECT value FROM meta WHERE key GLOB 'run-ledger:v1:*' ORDER BY key")) {
@@ -263,7 +265,7 @@ export async function exportRollback(db: AppDb, dbPath: string, configPath: stri
         "The artifact index in **artifacts.json** locates "+files.artifacts.length+" files under **current-v2/scratch/** and records their ownership and checksums.",
         ...(work.length?["**work.json** records "+work.length+" Work assignments, their approved routes, preparation decisions and source revisions. Each source points to its verified bytes under **current-v2/work-content/**. "+
           "The inventory includes earlier source revisions, local preparation receipts and full answer provenance. Each saved answer has a Markdown file and its separate citation checks. The copied current database retains the full prepared source units."]:[]),
-        "Historical output cards preserve their original paths. If a card reports an unresolved path after moving the profile, open **Files & outputs** in its owning chat. Match the filename, session ID and SHA-256 in **artifacts.json** to locate the verified export bytes.","",
+        "Historical output cards preserve their original paths. If a card reports an unresolved path after moving the profile, open **Files & outputs** in its owning chat. Match the filename, session ID, branch ID and SHA-256 in **artifacts.json** to locate the verified export bytes.","",
         ...changed, "",
         "## Items to review","",
         files.unresolved.length ? "The unresolved list in **artifacts.json** identifies "+files.unresolved.length+" items by owner or file. Review unassigned files and check uncertain submissions at their destination before considering a new action." : "The exported records contain no unresolved ownership, run or effect entries.",

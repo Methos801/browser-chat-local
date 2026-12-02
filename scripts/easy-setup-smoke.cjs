@@ -8,6 +8,9 @@ const { createCipheriv,createDecipheriv,randomBytes } = require('node:crypto');
 require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText, filename);
 const { Client } = require('@modelcontextprotocol/sdk/client');
 const { AppDb } = require('../src/electron/store/db.ts');
+const { ChatAccessStore } = require('../src/electron/store/chatAccess.ts');
+const { ChatPolicy } = require('../src/electron/store/chatPolicy.ts');
+const profileFiles = require('../src/electron/store/profileFiles.ts');
 const { SecretStore } = require('../src/electron/store/secrets.ts');
 const { McpManager } = require('../src/electron/agent/mcp.ts');
 const { McpOAuth } = require('../src/electron/services/mcpOAuth.ts');
@@ -20,6 +23,21 @@ const vault = () => { const values = new Map(); return { get: k => values.get(k)
 let count = 0;
 function fixture(config) { const secrets = vault(), file = path.join(dir, `${count++}.json`); if(config) fs.writeFileSync(file,JSON.stringify(config)); return { secrets, file, manager: new McpManager(file,{secrets}) }; }
 const secret = (secrets,name='sample') => JSON.parse(secrets.get(`mcp:${name}`) || '{}');
+function testCodec(){
+ const key=randomBytes(32);
+ return {
+  encrypt(value){
+   const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',key,iv);
+   const body=Buffer.concat([cipher.update(value,'utf8'),cipher.final()]);
+   return Buffer.concat([iv,cipher.getAuthTag(),body]);
+  },
+  decrypt(value){
+   const decipher=createDecipheriv('aes-256-gcm',key,value.subarray(0,12));
+   decipher.setAuthTag(value.subarray(12,28));
+   return Buffer.concat([decipher.update(value.subarray(28)),decipher.final()]).toString('utf8');
+  },
+ };
+}
 async function check(name, fn) { try { await fn(); passed++; console.log('PASS '+name); } catch(error) { failed++; console.error('FAIL '+name+'\n  '+error.message); } }
 (async () => {
  await check('ready-made links separate API keys from visible URL', () => {
@@ -68,7 +86,9 @@ async function check(name, fn) { try { await fn(); passed++; console.log('PASS '
  });
  for(const [toolName,argName] of [['tavily-search','max_results'],['tavily_search','max_results'],['web_search_exa','numResults']])await check('built-in web search routes through connected '+toolName, async () => {
   const registry=new ToolsRegistry();let received;
-  registry.register({name:'mcp__search__'+toolName,description:'Search',parameters:{},handler:async args=>{received=args;return 'fixture-source';}});
+  registry.register({name:'mcp__search__'+toolName,description:'Search',
+   parameters:{type:'object',properties:{query:{type:'string'},[argName]:{type:'number'}},required:['query']},
+   handler:async args=>{received=args;return 'fixture-source';}});
   const search=buildInternalTools({scratch:{},registry}).find(t=>t.name==='web_search');
   registry.register(search);
   const scope=registry.scoped({allows:()=>true,files:()=>[],onFileCreated() {}});
@@ -110,44 +130,67 @@ async function check(name, fn) { try { await fn(); passed++; console.log('PASS '
   assert.equal(secret(secrets).token,prior.token);
   assert.equal(durableToken,prior.token);
  });
- for(const side of ['old','new','unexpected'])await check('connector recovery verifies the '+side+' physical JSON after a crash', async () => {
+ for(const side of ['old','new','unexpected','relocated','absent','same-endpoint','sync-failure'])await check('connector recovery verifies the '+side+' physical state after an interruption', async () => {
   const tag=count++,file=path.join(dir,`${tag}.json`),dbPath=path.join(dir,`${tag}.sqlite`);
-  const key=randomBytes(32),codec={
-   encrypt(value){
-    const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',key,iv);
-    const body=Buffer.concat([cipher.update(value,'utf8'),cipher.final()]);
-    return Buffer.concat([iv,cipher.getAuthTag(),body]);
-   },
-   decrypt(value){
-    const decipher=createDecipheriv('aes-256-gcm',key,value.subarray(0,12));
-    decipher.setAuthTag(value.subarray(12,28));
-    return Buffer.concat([decipher.update(value.subarray(28)),decipher.final()]).toString('utf8');
-   },
-  };
-  const oldUrl='https://old.example/mcp',newUrl='https://new.example/mcp';
+  const codec=testCodec();
+  const oldUrl='https://old.example/mcp',newUrl=side==='same-endpoint'?oldUrl:'https://new.example/mcp';
   const db=await new AppDb(dbPath).open(),secrets=new SecretStore(db,codec),manager=new McpManager(file,{secrets});
-  const rename=fs.renameSync;let captured;
+  const rename=fs.renameSync,syncDirectory=profileFiles.syncDirectory;
+  let captured,oldOperation;
+  function policyFor(database,mcp){
+   const name='mcp__sample__echo',conversationId='fixture-chat';
+   const access=new ChatAccessStore(database);
+   const policy=new ChatPolicy(access,{
+    servers:()=>mcp.list().map(server=>({...server,status:'connected',tools:[{name:'echo',description:'Synthetic echo'}]})),
+    schema:()=>({name,description:'Synthetic echo',parameters:{type:'object',properties:{text:{type:'string'}},required:['text']}}),
+    generation:key=>mcp.accountGeneration(key)??database.get("SELECT value FROM meta WHERE key = ?",['connectorGeneration:'+key])?.value??'legacy',
+    nativeSearchGeneration:()=>undefined,conversationExists:()=>true,
+   });
+   return {policy,conversationId,name,operation:()=>policy.view(conversationId).operations.find(tool=>tool.name===name)};
+  }
   try {
    manager.save({name:'sample',transport:'http',url:oldUrl,token:'synthetic-old-token'});
    secrets.set('oauth:sample:client','{"client_id":"synthetic-old-client"}');
+   if(side==='same-endpoint'){
+    secrets.delete('mcp-account:sample');
+    db.run("INSERT INTO meta(key,value) VALUES(?,?)",['connectorGeneration:sample','legacy-fixture-grant']);
+    const {policy,conversationId,name,operation}=policyFor(db,manager);
+    oldOperation=operation().key;
+    policy.update(conversationId,[oldOperation],[]);
+    assert.equal(policy.authority({conversationId}).allows(name,{text:'fixture'}),true);
+   }
    secrets.flushSync();
+   if(side==='absent')fs.unlinkSync(file);
    fs.renameSync=(source,destination)=>{
-    if(destination===file)captured={vault:fs.readFileSync(dbPath),settings:fs.readFileSync(side==='old'?file:source)};
+    if(destination===file){
+     const settings=side==='absent'?null:fs.readFileSync(['old','relocated','same-endpoint'].includes(side)?file:source);
+     if(side==='same-endpoint')assert.deepEqual(settings,fs.readFileSync(source));
+     captured={vault:fs.readFileSync(dbPath),settings};
+    }
     return rename(source,destination);
    };
-   manager.save({name:'sample',transport:'http',url:newUrl,token:'synthetic-new-token'});
-  } finally {fs.renameSync=rename;await db.close();}
+   const change=()=>manager.save({name:'sample',transport:'http',url:newUrl,token:'synthetic-new-token'});
+   if(side==='sync-failure'){
+    profileFiles.syncDirectory=()=>{throw Error('Synthetic connector parent sync failure');};
+    assert.throws(change,/Synthetic connector parent sync failure/);
+    assert.equal(manager.getConfig(),null);
+    assert(secrets.hasStored('mcp-config-journal'));
+   }else change();
+  } finally {fs.renameSync=rename;profileFiles.syncDirectory=syncDirectory;await db.close();}
   assert(captured);
-  assert(!captured.settings.includes('synthetic-new-token'));
+  assert(!captured.settings?.includes('synthetic-new-token'));
   assert(!captured.vault.includes('synthetic-old-token'));
   assert(!captured.vault.includes('synthetic-new-token'));
   // Reopen the physical snapshots as a new session with no in-memory secrets.
-  fs.writeFileSync(dbPath,captured.vault);
-  fs.writeFileSync(file,side==='unexpected'?JSON.stringify({servers:{sample:{transport:'http',url:'https://third.example/mcp'}}}):captured.settings);
-  const recovered=await new AppDb(dbPath).open();
+  const root=side==='relocated'?fs.mkdtempSync(path.join(dir,'relocated-')):dir;
+  const reopenedDb=path.join(root,path.basename(dbPath)),reopenedFile=path.join(root,path.basename(file));
+  fs.writeFileSync(reopenedDb,captured.vault);
+  if(side==='absent')fs.unlinkSync(reopenedFile);
+  else fs.writeFileSync(reopenedFile,side==='unexpected'?JSON.stringify({servers:{sample:{transport:'http',url:'https://third.example/mcp'}}}):captured.settings);
+  const recovered=await new AppDb(reopenedDb).open();
   try {
-   const vault=new SecretStore(recovered,codec),reopened=new McpManager(file,{secrets:vault});
-   const receipt=()=>recovered.get("SELECT key FROM meta WHERE key LIKE 'secret:mcp-config-journal:%'");
+   const vault=new SecretStore(recovered,codec),reopened=new McpManager(reopenedFile,{secrets:vault});
+   const receipt=()=>vault.hasStored('mcp-config-journal');
    assert(receipt());
    if(side==='unexpected'){
     assert.throws(()=>reopened.loadConfig(),/requires recovery/);
@@ -155,13 +198,85 @@ async function check(name, fn) { try { await fn(); passed++; console.log('PASS '
     assert(receipt());
     return;
    }
-   const expected=side==='old'?{url:oldUrl,token:'synthetic-old-token',client:'{"client_id":"synthetic-old-client"}'}:
-     {url:newUrl,token:'synthetic-new-token',client:undefined};
+   if(side==='absent'){
+    reopened.initializeConfig(()=>{
+     assert.equal(receipt(),false);
+     assert.equal(secret(vault).token,'synthetic-old-token');
+     return '{"servers":{},"max_tool_calls":8}';
+    });
+    assert.deepEqual(reopened.list(),[]);
+    assert.equal(reopened.getConfig().max_tool_calls,8);
+    return;
+   }
+   const expected=['old','relocated'].includes(side)?{url:oldUrl,token:'synthetic-old-token',client:'{"client_id":"synthetic-old-client"}'}:
+     {url:newUrl,token:'synthetic-new-token',client:side==='same-endpoint'?'{"client_id":"synthetic-old-client"}':undefined};
    assert.equal(reopened.loadConfig().servers.sample.url,expected.url);
    assert.equal(secret(vault).token,expected.token);
    assert.equal(vault.get('oauth:sample:client'),expected.client);
-   assert.equal(receipt(),undefined);
+   assert.equal(receipt(),false);
+   if(side==='same-endpoint'){
+    const {policy,conversationId,name,operation}=policyFor(recovered,reopened);
+    assert.notEqual(operation().key,oldOperation);
+    assert.equal(policy.authority({conversationId}).allows(name,{text:'fixture'}),false);
+   }
   } finally {await recovered.close();}
+ });
+ await check('session-only storage preserves the encrypted account at its saved endpoint', async () => {
+  const tag=count++,file=path.join(dir,`${tag}.json`),dbPath=path.join(dir,`${tag}.sqlite`),codec=testCodec();
+  const db=await new AppDb(dbPath).open();
+  try{
+   const saved={name:'sample',transport:'http',url:'https://old.example/mcp'};
+   const durable=new McpManager(file,{secrets:new SecretStore(db,codec)});
+   durable.save({...saved,token:'synthetic-durable'});
+   const originalGeneration=durable.accountGeneration(saved.name);
+   const temporaryVault=new SecretStore(db),temporary=new McpManager(file,{secrets:temporaryVault});
+   assert.throws(()=>temporary.save({...saved,url:'https://new.example/mcp'}),/credentials are unavailable/);
+   assert.throws(()=>temporary.remove(saved.name),/credentials are unavailable/);
+   temporary.save({...saved,token:'synthetic-temporary'});
+   assert.equal(secret(temporaryVault).token,'synthetic-temporary');
+   assert.notEqual(temporary.accountGeneration(saved.name),originalGeneration);
+   assert.throws(()=>temporary.save({...saved,url:'https://new.example/mcp'}),/credentials are unavailable/);
+   assert.throws(()=>temporary.remove(saved.name),/credentials are unavailable/);
+   const reopenedVault=new SecretStore(db,codec),reopened=new McpManager(file,{secrets:reopenedVault});
+   assert.equal(reopened.loadConfig().servers.sample.url,saved.url);
+   assert.equal(reopened.accountGeneration(saved.name),originalGeneration);
+   assert.equal(secret(reopenedVault).token,'synthetic-durable');
+   const fresh={name:'temporary',transport:'http',url:'https://temporary.example/mcp'};
+   temporary.save({...fresh,token:'synthetic-session-only'});
+   assert.equal(secret(temporaryVault,fresh.name).token,'synthetic-session-only');
+   assert.equal(secret(reopenedVault,fresh.name).token,undefined);
+   assert.equal(reopened.accountGeneration(fresh.name),undefined);
+  }finally{await db.close();}
+ });
+ await check('a different encryption key requires reconnect at the saved endpoint before rebinding', async () => {
+  const tag=count++,file=path.join(dir,`${tag}.json`),dbPath=path.join(dir,`${tag}.sqlite`);
+  const originalCodec=testCodec(),alternateCodec=testCodec();
+  const input={name:'sample',transport:'http',url:'https://old.example/mcp'};
+  const original=await new AppDb(dbPath).open();
+  try{
+   const vault=new SecretStore(original,originalCodec);
+   new McpManager(file,{secrets:vault}).save({...input,token:'synthetic-original'});
+  }finally{await original.close();}
+  const beforeSettings=fs.readFileSync(file),beforeVault=fs.readFileSync(dbPath);
+  const moved=await new AppDb(dbPath).open();
+  try{
+   const vault=new SecretStore(moved,alternateCodec),manager=new McpManager(file,{secrets:vault});
+   assert.equal(vault.persistent,true);
+   assert.equal(vault.hasStored('mcp:sample'),true);
+   assert.equal(secret(vault).token,undefined);
+   assert.throws(()=>manager.save({...input,url:'https://new.example/mcp',token:'synthetic-unrelated'}),/original credential storage/);
+   assert.throws(()=>manager.remove(input.name),/original credential storage/);
+   assert.deepEqual(fs.readFileSync(file),beforeSettings);
+   assert.deepEqual(fs.readFileSync(dbPath),beforeVault);
+   manager.invalidateAccount(input.name);
+   manager.save({...input,token:'synthetic-reconnected'});
+   const reopenedVault=new SecretStore(moved,alternateCodec);
+   assert.equal(secret(reopenedVault).token,'synthetic-reconnected');
+   assert.equal(manager.list()[0].url,input.url);
+   assert.equal(reopenedVault.hasStored('mcp-config-journal'),false);
+   manager.save({...input,url:'https://new.example/mcp',token:'synthetic-rebound'});
+   assert.equal(secret(new SecretStore(moved,alternateCodec)).token,'synthetic-rebound');
+  }finally{await moved.close();}
  });
  await check('connector diagnostics redact whole credentials before truncation', () => {
   const {manager}=fixture();

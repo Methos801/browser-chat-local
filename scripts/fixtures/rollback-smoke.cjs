@@ -53,6 +53,7 @@ test('matched copies preserve changed chats, scoped artifact bytes, original car
   const output=index.artifacts.find(f=>f.name==='draft.md');
   assert.equal(output.scope,'session');
   assert.equal(output.sessionId,session);
+  assert.equal(output.branchId,conversation.snapshot(session).branchId);
   assert.equal(output.changeSinceSnapshot,'added');
   assert.equal(digest(fs.readFileSync(path.join(exported.directory,output.path))),output.sha256);
   assert.ok(index.unresolved.some(item=>item.kind==='missing-file' && item.name==='missing.md'));
@@ -74,6 +75,27 @@ test('matched copies preserve changed chats, scoped artifact bytes, original car
   assert.deepEqual(fs.readFileSync(path.join(exported.currentProfile,'browser-chat.sqlite')),before);
   const companion=await new AppDb(path.join(exported.currentProfile,'browser-chat.sqlite')).open();
   try {assert.deepEqual(new ConversationStore(companion).load(session).at(-1),result);} finally {await companion.close();}
+});
+
+test('portable artifacts identify the owning fork, including files missing from disk',async t=>{
+  const p=await active(t), out=profile(t);
+  const conversation=new ConversationStore(p.db), access=new ChatAccessStore(p.db);
+  const session=conversation.create('connection-local','m').id;
+  conversation.append(session,{role:'user',content:'Start a branch'});
+  conversation.append(session,{role:'assistant',content:'Branch from here'});
+  const root=conversation.snapshot(session);
+  const fork=conversation.forkAfter(session,root.branchId,root.revision,root.messages.at(-1).id,'rollback-fork');
+  fs.writeFileSync(path.join(p.directory,'scratch','fork-only.md'),'fork-specific output');
+  access.claimFile(session,'fork-only.md',fork.branchId);
+  access.claimFile(session,'fork-missing.md',fork.branchId);
+  assert.deepEqual(access.files(session,root.branchId),[]);
+  await p.db.flush();
+  const exported=await p.exportTo(path.join(out.directory,'bundle'));
+  const index=json(path.join(exported.directory,'artifacts.json'));
+  const file=index.artifacts.find(row=>row.name==='fork-only.md');
+  assert.deepEqual([file.sessionId,file.branchId],[session,fork.branchId]);
+  const missing=index.unresolved.find(row=>row.kind==='missing-file' && row.name==='fork-missing.md');
+  assert.deepEqual([missing.sessionId,missing.branchId],[session,fork.branchId]);
 });
 
 test('a missing, changed, or entirely foreign migration snapshot cannot be exported',async t=>{

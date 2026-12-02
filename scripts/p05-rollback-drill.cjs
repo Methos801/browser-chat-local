@@ -57,17 +57,30 @@ function verifyLegacyPackage(sourceDir, executable) {
     packagedFiles: files.length, executableSha256: sha(fs.readFileSync(executable)), asarSha256: sha(fs.readFileSync(app)) };
 }
 
-async function websocket(url, startup) {
+async function websocket(url, startup, timeoutMs, record) {
   const ws = new WebSocket(url);
   const pending = new Map();
   const observers = new Map();
   let sequence = 0;
+  function track(entries, key, method, resolve, reject, passive = false) {
+    const finish = callback => value => {
+      clearTimeout(timer);
+      entries.delete(key);
+      callback(value);
+    };
+    const entry = { resolve: finish(resolve), reject: finish(reject) };
+    const timer = passive ? undefined : setTimeout(() => {
+      const message = `Timed out after ${timeoutMs} ms waiting for debugger ${method}.`;
+      record('packaged-debugger-timeout', message);
+      entry.reject(Error(message));
+    }, timeoutMs);
+    entries.set(key, entry);
+    return entry;
+  }
   const disconnected = () => {
     const error = Error('Packaged renderer disconnected.');
     for (const { reject } of pending.values()) reject(error);
     for (const { reject } of observers.values()) reject(error);
-    pending.clear();
-    observers.clear();
   };
   const close = () => {
     disconnected();
@@ -78,11 +91,9 @@ async function websocket(url, startup) {
     const packet = JSON.parse(message.data);
     if (packet.method && observers.has(packet.method)) {
       observers.get(packet.method).resolve(packet.params);
-      observers.delete(packet.method);
     }
     const call = pending.get(packet.id);
     if (!call) return;
-    pending.delete(packet.id);
     if (packet.error) call.reject(Error(packet.error.message));
     else call.resolve(packet.result);
   });
@@ -105,11 +116,11 @@ async function websocket(url, startup) {
   }
   return {
     close,
-    once(method) {
+    once(method, { passive = false } = {}) {
       const event = new Promise((resolve, reject) => {
         assert.equal(ws.readyState, WebSocket.OPEN, 'The packaged renderer is disconnected.');
         assert.ok(!observers.has(method), 'Already waiting for ' + method);
-        observers.set(method, { resolve, reject });
+        track(observers, method, 'event ' + method, resolve, reject, passive);
       });
       // Callers may arm an event before awaiting a command. Keep cancellation observable
       // even when the command fails first and the caller never reaches the event await.
@@ -120,8 +131,9 @@ async function websocket(url, startup) {
       return new Promise((resolve, reject) => {
         assert.equal(ws.readyState, WebSocket.OPEN, 'The packaged renderer is disconnected.');
         const id = ++sequence;
-        ws.send(JSON.stringify({ method, params, id }));
-        pending.set(id, { resolve, reject });
+        const entry = track(pending, id, 'command ' + method, resolve, reject);
+        try { ws.send(JSON.stringify({ method, params, id })); }
+        catch (error) { entry.reject(error); }
       });
     },
   };
@@ -135,6 +147,10 @@ async function withPackagedRenderer(executable, profile, callback, options={}) {
   assert.ok(dir.startsWith(fs.realpathSync(os.tmpdir()) + path.sep), 'Use an isolated temporary profile.');
   const config = path.join(dir, 'mcp.config.json');
   assert.ok(fs.existsSync(config), 'Use an explicit fixture connector configuration.');
+  const protocolTimeoutMs = options.protocolTimeoutMs ?? 60000;
+  assert.ok(Number.isSafeInteger(protocolTimeoutMs) && protocolTimeoutMs > 0 && protocolTimeoutMs <= 2147483647);
+  const portFile = path.join(dir, 'DevToolsActivePort');
+  fs.rmSync(portFile, { force: true });
   const child = spawn(executable, ['--user-data-dir=' + dir, '--remote-debugging-address=127.0.0.1',
     '--remote-debugging-port=0', '--disable-backgrounding-occluded-windows', '--disable-gpu'], {
     windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, BROWSER_CHAT_MCP_CONFIG: config },
@@ -220,7 +236,6 @@ async function withPackagedRenderer(executable, profile, callback, options={}) {
       while (!connection) {
         startup.throwIfAborted();
         const match = diagnostic.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
-        const portFile = path.join(dir, 'DevToolsActivePort');
         const port = match?.[1] ?? (fs.existsSync(portFile) ? fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0] : '');
         if (/^\d+$/.test(port)) {
           startupPhase = 'waiting for the Browser Chat debugger target';
@@ -228,7 +243,7 @@ async function withPackagedRenderer(executable, profile, callback, options={}) {
           const targets = await fetch('http://127.0.0.1:' + port + '/json/list', { signal }).then(response => response.json()).catch(() => []);
           startup.throwIfAborted();
           const page = targets.find(target => target.type === 'page' && target.url.includes('app.asar/src/ui/index.html'));
-          if (page) connection = await websocket(page.webSocketDebuggerUrl, startup);
+          if (page) connection = await websocket(page.webSocketDebuggerUrl, startup, protocolTimeoutMs, record);
         }
         if (!connection) await delay(75, undefined, { signal: startup });
       }

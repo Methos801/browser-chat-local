@@ -142,6 +142,7 @@ export interface ProfileInventory {
   files: FileDigest[];
   directories: string[];
   externalConfig?: string;
+  missingDatabase?: string;
   unverifiedWorkObjects?: {name:string;expectedSha256:string;observedSha256:string}[];
 }
 export interface WorkObject {sha256:string;size:number}
@@ -207,7 +208,9 @@ export function inventory(databasePath: string, configPath: string, destination?
   if (destination) plainDirectory(destination);
   const config = relative(root, configPath);
   const external = referenceOnly || !config || isAbsolute(config) || config === ".." || config.startsWith(".." + sep);
-  const files = new Set([basename(databasePath)]);
+  const databaseName = basename(databasePath);
+  const missingDatabase = work === "recovery" && !entry(databasePath);
+  const files = new Set<string>(missingDatabase ? [] : [databaseName]);
   const directories = new Set<string>();
   function directory(name: string): void {
     if (directories.has(name) || name === ".") return;
@@ -269,5 +272,6 @@ export function inventory(databasePath: string, configPath: string, destination?
     syncDirectory(destination);
   }
   return { files: rows, directories: [...directories].sort(), externalConfig: external ? configPath : undefined,
+    ...(missingDatabase ? {missingDatabase:databaseName} : {}),
     ...(unverifiedWorkObjects.length ? {unverifiedWorkObjects} : {}) };
 }

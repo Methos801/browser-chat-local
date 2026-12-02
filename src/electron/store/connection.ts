@@ -184,8 +184,10 @@ export class ConnectionManager {
       const prior = this.routes.get(id)?.connection;
       const detected=await detectAdapter(url,auth);
       const kind=detected.kind;
-      const models=kind==="openai"?await lmStudioContext(detected.models,url,input.name,auth):detected.models;
+      const enriched=kind==="openai"?await lmStudioContext(detected.models,url,input.name,auth):detected.models;
       if (this.pendingConnections.get(id) !== attempt || !this.acceptsIdentity(id, url, auth)) throw Error("Connection setup was superseded");
+      const existing=this.routes.get(id)?.connection ?? this.locked.get(id);
+      const models=enriched ?? retainLoadedContext(detected.models,existing?.models);
       const identity = this.pin(id) ?? modelIdentity(url, auth);
       const connection: Connection = {
         name:input.name, id, auth, health: "connected", url, protocol: kind, models,
@@ -263,7 +265,8 @@ export class ConnectionManager {
     let models: ModelInfo[];
     try {
       const discovered = await route.adapter.listModels();
-      models = conn.protocol === "openai" ? await lmStudioContext(discovered, conn.url, conn.name, conn.auth) : discovered;
+      const enriched = conn.protocol === "openai" ? await lmStudioContext(discovered, conn.url, conn.name, conn.auth) : discovered;
+      models = enriched ?? retainLoadedContext(discovered,route.connection.models);
     } catch (error) {
       if (!this.current(connectionId, route)) return [];
       if (route.refresh !== refresh) return route.connection.models;
@@ -759,6 +762,14 @@ export class ConnectionManager {
 /* ------------------------------ helpers ------------------------------- */
 
 /** Keep the random per-route salt and slow credential verifier inside the host store. */
+function retainLoadedContext(models:ModelInfo[],previous:ModelInfo[]=[]):ModelInfo[] {
+  const loadedById=new Map(previous.map(model=>[model.id,model.loadedContextWindow]));
+  return models.map(model=>{
+    const loaded=model.loadedContextWindow ?? loadedById.get(model.id);
+    return loaded===undefined ? model : {...model,loadedContextWindow:loaded};
+  });
+}
+
 function modelIdentity(url: string, auth?: string): string {
   if (!auth) return JSON.stringify({url});
   const salt = randomBytes(16);

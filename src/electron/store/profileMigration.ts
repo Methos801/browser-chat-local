@@ -14,9 +14,14 @@ export interface MigrationOptions {
   migrationCheckpoint?: (phase: MigrationPhase, paths: MigrationPaths) => void;
 }
 
+type RecoverySnapshot =
+  | {status:"verified";directory:string;manifestHash:string;contents:ProfileInventory}
+  | {status:"unavailable";reason:string};
+
 export class ProfileRecoveryError extends Error {
   constructor(readonly kind: "future" | "corrupt" | "migration", readonly profilePath: string,
-    private readonly configPath: string, message: string, readonly backupPath?: string) {
+    private readonly configPath: string, message: string, readonly backupPath?: string,
+    private readonly recoverSnapshot?: (destination:string)=>RecoverySnapshot) {
     super(message);
     this.name = "ProfileRecoveryError";
   }
@@ -32,8 +37,9 @@ export class ProfileRecoveryError extends Error {
     verifyCopyEntries(destination, captured);
     const configCopy = captured.externalConfig ?? join(destination, relative(dirname(this.profilePath), this.configPath));
     equal(inventory(join(destination, basename(this.profilePath)), configCopy,undefined,!!captured.externalConfig,"recovery"), captured, "Recovery export verification failed");
+    const legacySnapshot = this.recoverSnapshot?.(destination);
     const note = join(destination, "recovery-inventory-" + randomUUID() + ".json");
-    writeAtomic(note, JSON.stringify({ format: 1, ...captured }, null, 2));
+    writeAtomic(note, JSON.stringify({ format: 1, ...captured, legacySnapshot }, null, 2));
   }
 }
 
@@ -179,6 +185,24 @@ function verifiedBackup(SQL: SqlJsStatic, databasePath: string, marker: Marker, 
   } finally { reopened.close(); }
 }
 
+function recoverCompletedBackup(SQL: SqlJsStatic, databasePath: string, marker: Marker, destination: string): RecoverySnapshot {
+  let source: ReturnType<typeof verifiedBackup>;
+  try { source = verifiedBackup(SQL,databasePath,marker); }
+  catch (error) {
+    return {status:"unavailable",reason:error instanceof Error ? error.message : "Snapshot verification failed."};
+  }
+  const directory = "legacy-v1-" + randomUUID();
+  const target = join(destination,directory);
+  fs.mkdirSync(target,{mode:0o700});
+  const external = source.manifest.config.external;
+  const copied = inventory(source.backupDb,source.config,target,!!external);
+  equal(copied,source.manifest.contents,"The protected snapshot changed during recovery export");
+  verifyCopyEntries(target,copied);
+  const configCopy = external ?? join(target,source.manifest.config.local!);
+  equal(inventory(join(target,basename(databasePath)),configCopy,undefined,!!external),copied,"The copied snapshot failed verification");
+  return {status:"verified",directory,manifestHash:source.manifestHash,contents:copied};
+}
+
 export function matchedRollbackSource(SQL: SqlJsStatic, databasePath: string, config: string, pending?: Uint8Array) {
   const marker = readMarker(join(databasePath + ".migration-v2","state.json"));
   if (!marker || marker.phase !== "complete") throw Error("A completed v1 migration snapshot is unavailable for this profile.");
@@ -261,7 +285,12 @@ export function openProfile(SQL: SqlJsStatic, dbPath: string, baseSchema: string
     // A completed migration followed by an explicitly restored old profile
     // starts a separate snapshot. Earlier snapshots remain available.
     const pending = previous && previous.phase !== "complete" ? previous : undefined;
-    if (!source && !pending) throw Error("Missing active profile after a completed migration");
+    if (!source && previous?.phase === "complete") {
+      throw new ProfileRecoveryError("migration",databasePath,config,
+        "Browser Chat could not open this profile safely. Missing active profile after a completed migration.",
+        join(recovery,previous.id,"profile"),destination=>recoverCompletedBackup(SQL,databasePath,previous,destination));
+    }
+    if (!source && !pending) throw Error("The active profile is missing.");
     const id = pending?.id ?? randomUUID();
     const attempt = join(recovery, id);
     backupPath = join(attempt, "profile");

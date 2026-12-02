@@ -10,7 +10,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { app, BrowserWindow, ipcMain, shell, dialog, safeStorage, clipboard, MessageChannelMain } from "electron";
-import { existsSync, copyFileSync, writeFileSync, readFileSync } from "node:fs";
+import { existsSync, writeFileSync, readFileSync } from "node:fs";
 import { AppDb } from "./store/db";
 import { RunLedger } from "./store/runLedger";
 import { replaceFileAtomically } from "./store/profileFiles";
@@ -203,10 +203,6 @@ function notifyWorkChange(taskId?:string) {
   if(closing)return;
   const contents=mainWindow?.webContents;
   if (contents && !contents.isDestroyed()) contents.send("workPreparationChanged",taskId);
-}
-
-function invalidateConnectorGrants(name: string) {
-  db.run("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", ["connectorGeneration:" + name, randomUUID()]);
 }
 
 function searchAccountGeneration(credential?: string): string {
@@ -807,8 +803,8 @@ function registerIpc(mgr: ConnectionManager, scratch: ScratchPad) {
   handle('listMcpServers',()=>mcp!.list());
   handle('saveMcpServer',(_e,input)=>reloadTools(input.name,()=>mcp!.save(input),input.oauth?input.name:undefined));
   handle('toggleMcpServer',(_e,name,enabled)=>reloadTools(name,()=>mcp!.toggle(name,enabled),enabled?name:undefined));
-  handle('removeMcpServer',(_e,name)=>reloadTools(name,()=>{mcp!.remove(name);invalidateConnectorGrants(name);}));
-  handle('reconnectMcpServer',(_e,name,signIn)=>reloadTools(name,()=>{if(signIn)invalidateConnectorGrants(name);},signIn?name:undefined));
+  handle('removeMcpServer',(_e,name)=>reloadTools(name,()=>mcp!.remove(name)));
+  handle('reconnectMcpServer',(_e,name,signIn)=>reloadTools(name,()=>{if(signIn)mcp!.invalidateAccount(name);},signIn?name:undefined));
   handle('cancelMcpConnection',()=>mcp!.cancelSignIn());
   handle('copyText',(_e,text:string)=>clipboard.writeText(text));
   handle('openLink',(_e,url:string)=>{if(!['http:','https:'].includes(new URL(url).protocol))throw Error('Only web links can be opened.');return shell.openExternal(url);});
@@ -1307,13 +1303,11 @@ app.whenReady().then(async () => {
   registry.register(library.referenceTool());
   registry.register({name:"machine_info",description:"Read the host computer's detected memory, chip and local-server capabilities.",parameters:{type:"object",properties:{}},handler:async()=>JSON.stringify(machine)});
 
-  if (!existsSync(configPath)) {
+  mcp = new McpManager(configPath,{secrets,openExternal:url=>shell.openExternal(url),runner:localRunner(app.getPath("userData"))});
+  mcp.initializeConfig(()=>{
     const template = join(app.getAppPath(),"mcp.config.json");
-    if (existsSync(template)) copyFileSync(template,configPath);
-    else writeFileSync(configPath,'{"servers":{}}');
-  }
-  mcp = new McpManager(configPath,{secrets,onAccountChange:invalidateConnectorGrants,openExternal:url=>shell.openExternal(url),runner:localRunner(app.getPath("userData"))});
-  mcp.loadConfig();
+    return existsSync(template) ? readFileSync(template) : '{"servers":{}}';
+  });
 
   const maxIterations = mcp.getConfig()?.max_tool_calls ?? 6;
   access = new ChatAccessStore(db);
@@ -1329,7 +1323,8 @@ app.whenReady().then(async () => {
   policy = new ChatPolicy(access, {
     servers: () => mcp!.list(),
     schema: name => registry.specs([name])[0],
-    generation: name => db.get<{value:string}>("SELECT value FROM meta WHERE key = ?", ["connectorGeneration:" + name])?.value ?? "legacy",
+    generation: name => mcp!.accountGeneration(name) ??
+      db.get<{value:string}>("SELECT value FROM meta WHERE key = ?", ["connectorGeneration:" + name])?.value ?? "legacy",
     nativeSearchGeneration: () => searchGeneration,
     enabledSkills: request => library.select(request).map(skill => skill.id),
     conversationExists: id => !!history.get(id),

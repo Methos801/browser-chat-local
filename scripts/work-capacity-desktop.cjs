@@ -88,7 +88,7 @@ async function main(){
   fs.writeFileSync(path.join(root,'route.json'),q({origin}));
   async function launch(stage,visit,options,binary=executable,profileDirectory=profile){
     await withPackagedRenderer(path.resolve(binary),profileDirectory,async(evaluate,protocol)=>{
-      const exception=protocol.once('Runtime.exceptionThrown').then(({exceptionDetails})=>{
+      const exception=protocol.once('Runtime.exceptionThrown',{passive:true}).then(({exceptionDetails})=>{
         throw Error(exceptionDetails.exception?.description??exceptionDetails.text);
       });
       return Promise.race([exception,(async()=>{

@@ -103,6 +103,43 @@ test('a failed first active checksum restores the physical v1 snapshot and prese
   await (await new AppDb(p.databasePath).open()).close();
 });
 
+test('recovery exports remaining files when the active database is missing', async t => {
+  for (const corruptSnapshot of [false,true]) {
+    const p = profile(t), out = profile(t);
+    await (await new AppDb(p.databasePath).open()).close();
+    const store = p.databasePath + '.migration-v2';
+    const marker = JSON.parse(fs.readFileSync(path.join(store,'state.json')));
+    assert.equal(marker.phase,'complete');
+    const snapshot = path.join(store,marker.id,'profile');
+    if (corruptSnapshot) fs.writeFileSync(path.join(snapshot,'scratch','minutes.md'),'Changed snapshot');
+    const minutes = path.join(p.directory,'scratch','minutes.md');
+    fs.writeFileSync(minutes,'Current scratch contents');
+    fs.unlinkSync(p.databasePath);
+    const error = await rejected(p);
+    assert.match(error.message,/Missing active profile/);
+    const dest = path.join(out.directory,'missing-database-export');
+    error.exportTo(dest);
+    const names = fs.readdirSync(dest);
+    const note = JSON.parse(fs.readFileSync(path.join(dest,names.find(name=>name.startsWith('recovery-inventory-')))));
+    assert.equal(note.missingDatabase,'browser-chat.sqlite');
+    assert.equal(fs.existsSync(path.join(dest,'browser-chat.sqlite')),false);
+    assert.equal(fs.readFileSync(path.join(dest,'scratch','minutes.md'),'utf8'),'Current scratch contents');
+    assert.deepEqual(fs.readFileSync(path.join(dest,'mcp.config.json')),fs.readFileSync(path.join(p.directory,'mcp.config.json')));
+    assert.equal(fs.existsSync(p.databasePath),false);
+    if (corruptSnapshot) {
+      assert.equal(note.legacySnapshot.status,'unavailable');
+      assert.match(note.legacySnapshot.reason,/checksum/);
+      assert.equal(names.some(name=>name.startsWith('legacy-v1-')),false);
+    } else {
+      assert.equal(note.legacySnapshot.status,'verified');
+      assert.equal(note.legacySnapshot.manifestHash,marker.manifestHash);
+      const copied = path.join(dest,note.legacySnapshot.directory);
+      verifyLegacyProfile(copied);
+      assert.deepEqual(fs.readFileSync(path.join(copied,'browser-chat.sqlite')),fs.readFileSync(path.join(snapshot,'browser-chat.sqlite')));
+    }
+  }
+});
+
 test('future and corrupt databases export their bytes without writing to the profile', async t => {
   for (const kind of ['future','corrupt','truncated']) {
     const p = profile(t), out = profile(t);

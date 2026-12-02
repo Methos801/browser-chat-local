@@ -132,6 +132,56 @@ test('Anthropic discovery assembles all pages and rejects an incomplete refresh'
   await assert.rejects(adapter.listModels(), /HTTP 503/);
 });
 
+test('LM Studio retains the last loaded context until native metadata verifies a change', { timeout: 15000 }, async t => {
+  const loadedContext = 8192, maximum = 32768;
+  const modelPath = '/api/v1/models';
+  const modelCatalog = ids => ({ data: ids.map(id => ({ id, context_length: maximum })) });
+  let ids = [modelId, secondId];
+  let native = response => json(response, { models: ids.map(key => ({ key, max_context_length: maximum,
+    loaded_instances: [{ id: key, config: { context_length: loadedContext } }] })) });
+  const url = await endpoint(t, ({url}, response) => {
+    if (url === '/v1/models') return json(response, modelCatalog(ids));
+    if (url === modelPath) return native(response);
+    return json(response, {}, 404);
+  });
+  const settings = { get: () => ({ automatic: false, contextTokens: maximum, maxOutputTokens: 512, memoryRecall: false }) };
+  const manager = new ConnectionManager({ settings });
+  const input = { id: 'fixture', name: 'LM Studio', url };
+  assert.equal((await manager.connect(input)).status, 'connected');
+  const assertContext = (loaded, effective) => {
+    const info = manager.previewContext({ connectionId: input.id, modelId, messages: [{ role: 'user', content: 'Test limit' }] });
+    assert.equal(info.loadedContextTokens, loaded);
+    assert.equal(info.limitTokens, effective);
+  };
+  assertContext(loadedContext, loadedContext);
+
+  // The primary catalog confirms a removal and announces a new model even
+  // though the separate local metadata request has temporarily failed.
+  ids = [modelId, 'new-model'];
+  native = response => json(response, {}, 503);
+  let refreshed = await manager.listModels(input.id);
+  assert.deepEqual(refreshed.map(model => model.id), ids);
+  assert.equal(refreshed[0].loadedContextWindow, loadedContext);
+  assert.equal(refreshed[1].loadedContextWindow, undefined);
+  assert.throws(() => manager.workRoute(input.id, secondId), /available answer model/);
+  assertContext(loadedContext, loadedContext);
+  assert.equal((await manager.connect(input)).status, 'connected');
+  assertContext(loadedContext, loadedContext);
+
+  native = response => json(response, { models: [{ key: modelId }] });
+  await manager.listModels(input.id);
+  assertContext(loadedContext, loadedContext);
+  native = response => json(response, { models: [{ key: modelId, loaded_instances: [{ id: modelId, config: {} }] }] });
+  await manager.listModels(input.id);
+  assertContext(loadedContext, loadedContext);
+  native = response => json(response, { models: [{ key: modelId, max_context_length: maximum, loaded_instances: [] }] });
+  refreshed = await manager.listModels(input.id);
+  assert.equal(refreshed[0].loadedContextWindow, undefined);
+  assertContext(undefined, maximum);
+  ids = [];
+  assert.deepEqual(await manager.listModels(input.id), []);
+});
+
 test('an Ollama fallback connection refreshes with the tags catalog used to connect', { timeout: 10000 }, async t => {
   let tags = [{ name: modelId }];
   const url = await endpoint(t, ({ url }, response) => {

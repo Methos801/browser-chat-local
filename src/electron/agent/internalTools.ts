@@ -109,8 +109,13 @@ export function buildInternalTools(deps: InternalToolsDeps): Tool[] {
         const configured = deps.registry?.names().some(isSearch);
         const connected = context.specs().find(tool => isSearch(tool.name));
         if (connected) {
-          const n = Math.min(Math.max(Math.trunc(max_results ?? 5), 1), 10);
-          return context.invoke(connected.name, { query, ...(connected.name.endsWith("web_search_exa") ? { numResults: n } : { max_results: n }) });
+          const limit = connected.name.endsWith("web_search_exa") ? "numResults" : "max_results";
+          const { properties } = connected.parameters;
+          const input: Record<string, unknown> = { query };
+          if (properties && typeof properties === "object" && Object.prototype.hasOwnProperty.call(properties, limit)) {
+            input[limit] = Math.min(Math.max(Math.trunc(max_results ?? 5), 1), 10);
+          }
+          return context.invoke(connected.name, input);
         }
         if (configured) throw Error("Connected search is outside the current scope");
         const key = deps.searchCredential ? deps.searchCredential() : process.env.TAVILY_API_KEY;

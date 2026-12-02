@@ -2,8 +2,8 @@ import { createHash,randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { runEffect, EffectNotStarted } from './runControl';
 import type { InvocationContext } from './invocation';
-import { readFileSync,writeFileSync,renameSync,mkdirSync,unlinkSync,openSync,closeSync,fsyncSync } from 'node:fs';
-import { dirname,resolve } from 'node:path';
+import { existsSync,readFileSync,writeFileSync,renameSync,mkdirSync,unlinkSync,openSync,closeSync,fsyncSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -12,6 +12,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { Tool } from './registry';
 import type { McpServerInput,McpServerView } from '../features';
 import type { SecretStore } from '../store/secrets';
+import { replaceFileAtomically,syncDirectory } from '../store/profileFiles';
 import { identifyConnector,splitConnectionUrl,placeholderSecret } from '../connectors';
 import { McpOAuth } from '../services/mcpOAuth';
 import { connectorFetch } from '../services/connectorFetch';
@@ -23,6 +24,8 @@ export interface McpConfig {servers:Record<string,McpServerConfig>;max_tool_call
 type VaultJournal={version:1;before:string|null;after:string;previous:[string,string|null][]};
 const digest=(bytes:Buffer|string)=>createHash('sha256').update(bytes).digest('hex');
 const digestPattern=/^[0-9a-f]{64}$/;
+const journalKey='mcp-config-journal';
+const accountKey=(name:string)=>`mcp-account:${name}`;
 export class McpManager {
  private activeCall = new AsyncLocalStorage<{context:InvocationContext; live:()=>boolean; transmitted:boolean}>();
  private config:McpConfig|null=null;
@@ -33,6 +36,22 @@ export class McpManager {
  private views=new Map<string,McpServerView>();
  constructor(private readonly configPath:string,private options:{secrets?:SecretStore;onAccountChange?:(name:string)=>void;openExternal?:(url:string)=>Promise<void>;runner?:(command:string,args:string[],env:Record<string,string>)=>{command:string;args:string[];env:Record<string,string>;cwd?:string}}={}){}
  getConfig():McpConfig|null{return this.config;}
+ initializeConfig(defaultBytes:()=>Buffer|string):void {
+  this.loadConfig();
+  if(existsSync(this.configPath))return;
+  mkdirSync(dirname(this.configPath),{recursive:true});
+  replaceFileAtomically(this.configPath,defaultBytes());
+  this.loadConfig();
+ }
+ accountGeneration(name:string):string|undefined{return this.options.secrets?.get(accountKey(name));}
+ invalidateAccount(name:string):void {
+  const vault=this.options.secrets;
+  if(vault){
+   vault.set(accountKey(name),randomUUID());
+   vault.flushSync?.();
+  }
+  this.options.onAccountChange?.(name);
+ }
  loadConfig():McpConfig|null {
   let raw:Buffer|null|undefined;
   try{raw=this.configBytes();}catch{/* Existing unreadable configuration stays unavailable. */}
@@ -54,6 +73,7 @@ export class McpManager {
    if(!isDeepStrictEqual(previous, secret)){
     changedAccounts.push(name);
     changes.set(`mcp:${name}`,JSON.stringify(secret));
+    changes.set(accountKey(name),randomUUID());
    }
   }
   if(migrated)this.commitConfig(next!,changes);
@@ -84,7 +104,8 @@ export class McpManager {
   const changedMode=!!prior&&!!prior.oauth!==!!input.oauth;
   const migratedTavily=input.provider==='tavily'&&identifyConnector({name:input.name,...prior})?.id==='tavily'&&prior?.transport==='stdio'&&input.transport==='http'&&new URL(input.url!).origin==='https://mcp.tavily.com'&&!input.oauth?secret.env?.TAVILY_API_KEY??prior?.env?.TAVILY_API_KEY:undefined;
   const changes=new Map<string,string|undefined>();
-  if(prior&&(!sameEndpoint||changedMode)){
+  if(!sameEndpoint||changedMode){
+   this.requireReadableCredentials(input.name);
    secret={};for(const part of ['tokens','client','redirect'])changes.set(`oauth:${input.name}:${part}`,undefined);
   }
   if(parsed && Object.keys(parsed.query).length)secret.query={...secret.query,...parsed.query};
@@ -94,17 +115,20 @@ export class McpManager {
   else if(migratedTavily&&!placeholderSecret(migratedTavily))secret.token=migratedTavily;
   if(input.oauth){delete secret.token;delete secret.query;}
   if((Object.keys(secret.env??{}).length||Object.keys(secret.query??{}).length||secret.token)&&!this.options.secrets)throw Error('Credential storage is not available.');
-  changes.set(`mcp:${input.name}`,JSON.stringify(secret));
+  changes.set(`mcp:${input.name}`,Object.keys(secret).length?JSON.stringify(secret):undefined);
+  const accountChanged=!sameEndpoint||changedMode||!isDeepStrictEqual(priorSecret,secret);
+  if(accountChanged)changes.set(accountKey(input.name),randomUUID());
   const server:McpServerConfig={transport:input.transport,command:input.command,args:input.args??[],url:input.url,enabled:input.enabled!==false,timeout:Math.min(120,Math.max(5,input.timeout??30)),oauth:!!input.oauth,provider:input.provider};
   this.commitConfig({...cfg,servers:{...cfg.servers,[input.name]:server}},changes);
   this.views.delete(input.name);
-  if(!isDeepStrictEqual(priorSecret, secret) || changedMode) this.options.onAccountChange?.(input.name);
+  if(accountChanged)this.options.onAccountChange?.(input.name);
  }
  remove(name:string):void {
   const cfg=this.loadConfig();if(!cfg)return;
+  this.requireReadableCredentials(name);
   const servers={...cfg.servers};
   delete servers[name];
-  const changes=new Map<string,string|undefined>([[`mcp:${name}`,undefined]]);
+  const changes=new Map<string,string|undefined>([[`mcp:${name}`,undefined],[accountKey(name),randomUUID()]]);
   for(const part of ['tokens','client','redirect'])changes.set(`oauth:${name}:${part}`,undefined);
   this.commitConfig({...cfg,servers},changes);
   this.views.delete(name);
@@ -133,7 +157,7 @@ export class McpManager {
    try{
     if(server.oauth&&this.options.secrets){provider=new McpOAuth(name,this.options.secrets,name===interactiveName,async url=>{
       if(!this.options.openExternal)throw Error('Browser sign-in is unavailable');
-      this.options.onAccountChange?.(name);
+      this.invalidateAccount(name);
       await this.options.openExternal(url);
     });this.authorizing.add(provider);await provider.listen();}
     assertCurrent();
@@ -170,7 +194,11 @@ export class McpManager {
   try{return readFileSync(this.configPath);}
   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return null;throw error;}
  }
- private journalKey():string{return 'mcp-config-journal:'+digest(resolve(this.configPath));}
+ private requireReadableCredentials(name:string):void {
+  const vault=this.options.secrets;
+  const keys=[`mcp:${name}`,accountKey(name),...['tokens','client','redirect'].map(part=>`oauth:${name}:${part}`)];
+  if(keys.some(key=>vault?.hasUnreadableStored?.(key)))throw Error('Encrypted connector credentials are unavailable. Reopen Browser Chat with the original credential storage before changing this connector.');
+ }
  private setVaultValue(vault:SecretStore,key:string,value:string|null|undefined):void {
   if(value==null)vault.delete(key);
   else vault.set(key,value);
@@ -180,15 +208,19 @@ export class McpManager {
   catch(error){vault.set(key,raw);throw error;}
  }
  private recoverConfig(bytes:Buffer|null|undefined):void {
-  const vault=this.options.secrets;if(!vault?.persistent)return;
-  const key=this.journalKey(),raw=vault.get(key);if(raw===undefined)return;
+  const vault=this.options.secrets;if(!vault)return;
   const error=()=>Error('Connector configuration requires recovery. Restore the matching connector settings file and reopen Browser Chat.');
+  const raw=vault.get(journalKey);
+  if(raw===undefined){
+   if(vault.hasStored?.(journalKey))throw error();
+   return;
+  }
   let journal:VaultJournal;
   try{journal=JSON.parse(raw);}catch{throw error();}
   if(journal?.version!==1||!(journal.before===null||typeof journal.before==='string'&&digestPattern.test(journal.before))||
       typeof journal.after!=='string'||!digestPattern.test(journal.after)||!Array.isArray(journal.previous)||
       journal.previous.some(pair=>!Array.isArray(pair)||pair.length!==2||typeof pair[0]!=='string'||
-        !/^(?:mcp:.+|oauth:.+:(?:tokens|client|redirect))$/s.test(pair[0])||
+        !/^(?:mcp(?:-account)?:.+|oauth:.+:(?:tokens|client|redirect))$/s.test(pair[0])||
         !(pair[1]===null||typeof pair[1]==='string')))throw error();
   if(bytes===undefined)throw error();
   const current=bytes===null?null:digest(bytes);
@@ -196,8 +228,8 @@ export class McpManager {
    if(current!==journal.before)throw error();
    for(const [entry,value] of journal.previous)this.setVaultValue(vault,entry,value);
    vault.flushSync();
-  }
-  this.clearJournal(vault,key,raw);
+  }else syncDirectory(dirname(this.configPath));
+  this.clearJournal(vault,journalKey,raw);
  }
  private commitConfig(next:McpConfig,changes=new Map<string,string|undefined>()):void {
   mkdirSync(dirname(this.configPath),{recursive:true});
@@ -209,7 +241,6 @@ export class McpManager {
    const previous=vault.get(key);
    if(previous!==value)prior.set(key,previous??null);
   }
-  const journalKey=this.journalKey();
   let journal:string|undefined;
   if(vault?.persistent&&prior.size){
    const previous=this.configBytes();
@@ -241,6 +272,11 @@ export class McpManager {
     this.config=null;
     throw new AggregateError(failed,'Could not save or fully restore the connector configuration.');
    }
+   throw error;
+  }
+  try{syncDirectory(dirname(this.configPath));}
+  catch(error){
+   this.config=null;
    throw error;
   }
   this.config=next;
